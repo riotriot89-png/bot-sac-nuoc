@@ -117,7 +117,7 @@ def install(bot):
                     log.warning("Facebook delivery failed: %s", type(exc).__name__)
         except Exception as exc:
             state["status"] = f"Lỗi quét: {type(exc).__name__}. Kiểm tra Chromium và quyền truy cập Facebook."
-            log.warning("Facebook scan failed: %s", type(exc).__name__)
+            log.exception("Facebook scan failed")
 
     @poll.before_loop
     async def ready():
@@ -173,7 +173,7 @@ def install(bot):
             pid, post = next(iter(posts.items()))
             await i.followup.send(embed=embed(pid,post), ephemeral=True)
         except Exception as exc:
-            await i.followup.send(f"Không đọc được Facebook: {type(exc).__name__}. Kiểm tra Playwright, Chromium và truy cập công khai.", ephemeral=True)
+            await i.followup.send(f"Không đọc được Facebook: {type(exc).__name__}\n{str(exc)[:1400]}", ephemeral=True)
 
     bot.tree.add_command(group)
     poll.start()
