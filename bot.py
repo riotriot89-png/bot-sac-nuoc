@@ -30,6 +30,13 @@ class Bot(discord.Client):
             """)
             db.commit()
 
+        try:
+            from facebook_feed import install
+            install(self)
+        except Exception:
+            import logging
+            logging.exception('Facebook feed initialization failed')
+
         await self.tree.sync()
 
     async def on_ready(self):
