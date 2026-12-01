@@ -30,13 +30,6 @@ class Bot(discord.Client):
             """)
             db.commit()
 
-        try:
-            from facebook_feed import install
-            install(self)
-        except Exception:
-            import logging
-            logging.exception('Facebook feed initialization failed')
-
         await self.tree.sync()
 
     async def on_ready(self):
@@ -113,6 +106,35 @@ async def autoreply(
 
     await interaction.response.send_message(
         "Đã lưu câu trả lời tự động.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(description="Xóa câu trả lời tự động theo từ khóa")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(tukhoa="Từ khóa cần xóa")
+async def delautoreply(
+    interaction: discord.Interaction,
+    tukhoa: app_commands.Range[str, 1, 200],
+):
+    if not interaction.permissions.manage_guild:
+        await interaction.response.send_message(
+            "Bạn cần quyền Quản lý máy chủ để dùng lệnh này.", ephemeral=True
+        )
+        return
+
+    keyword = tukhoa.strip().casefold()
+    with closing(sqlite3.connect(DATABASE)) as db:
+        cursor = db.execute(
+            "DELETE FROM autoreplies WHERE guild_id = ? AND keyword = ?",
+            (interaction.guild_id, keyword),
+        )
+        deleted = cursor.rowcount
+        db.commit()
+
+    await interaction.response.send_message(
+        "Đã xóa câu trả lời tự động." if deleted else "Không tìm thấy từ khóa này.",
         ephemeral=True,
     )
 
