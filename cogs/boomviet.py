@@ -314,7 +314,7 @@ class CatalogView(discord.ui.View):
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
-            await interaction.response.send_message("Hãy dùng /boomviet để mở menu riêng.",ephemeral=True)
+            await interaction.response.send_message("Hãy sử dụng lệnh riêng để tra cứu.",ephemeral=True)
             return False
         return True
 
@@ -327,7 +327,7 @@ class CatalogView(discord.ui.View):
     async def render(self):
         self.controls()
         it, source = self.rows[self.index]
-        embed = discord.Embed(title=str(it.get("ten","BoomViet"))[:256],color=0xFFC928 if self.category=="may" else 0x2499F5,url=BASE)
+        embed = discord.Embed(title=str(it.get("ten","BoomViet"))[:256],color=0xFFC928 if self.category=="may" else 0x2499F5)
         file = None
         art = None
         if self.category == "may":
@@ -339,14 +339,14 @@ class CatalogView(discord.ui.View):
             embed.set_image(url=asset_url(poster.get("w") or poster["p"]))
         elif self.category == "nhan_vat":
             embed.description = str(it.get("mo_ta",""))[:4096]
-            for key,label in [("bong","💧 Bóng nước"),("suc_no","💥 Sức nổ"),("toc_do","⚡ Tốc độ")]:
+            for key,label in [("bong","Bóng nước"),("suc_no","Sức nổ"),("toc_do","Tốc độ")]:
                 v = it.get("chi_so",{}).get(key,[])
                 if len(v)>=2:
                     embed.add_field(name=label,value=f"{v[0]} → {v[1]}")
             embed.add_field(name="Sở hữu",value="Miễn phí" if it.get("mien_phi") else "Cửa hàng")
             art = it.get("anh",{}).get("chop")
         elif self.category == "pet":
-            for key,label in [("chu_dong","⚔️ Kỹ năng chủ động"),("bi_dong","🛡️ Kỹ năng bị động"),("nguon","📍 Nguồn sở hữu")]:
+            for key,label in [("chu_dong","Kỹ năng chủ động"),("bi_dong","Kỹ năng bị động"),("nguon","Nguồn sở hữu")]:
                 embed.add_field(name=label,value="\n".join(map(str,it.get(key,[])))[:1024] or "Chưa có dữ liệu",inline=False)
             art = it.get("anh",{}).get("chop")
         else:
@@ -358,7 +358,7 @@ class CatalogView(discord.ui.View):
                 embed.set_thumbnail(url="attachment://boomviet.png")
             except Exception:
                 log.exception("BoomViet sprite failed")
-        embed.set_footer(text=f"BoomViet • {self.index+1}/{len(self.rows)}" + (" • Dữ liệu lưu tạm" if self.stale else " • Nguồn website"))
+        embed.set_footer(text=f"{self.index+1}/{len(self.rows)}")
         return embed,file
 
     async def move(self, interaction, index):
@@ -375,11 +375,11 @@ class CatalogView(discord.ui.View):
     async def choose(self, interaction):
         await self.move(interaction,int(self.select.values[0]))
 
-    @discord.ui.button(label="◀ Trước",style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Trước",style=discord.ButtonStyle.secondary)
     async def prev(self, interaction, button):
         await self.move(interaction,self.index-1)
 
-    @discord.ui.button(label="Sau ▶",style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Sau",style=discord.ButtonStyle.primary)
     async def next(self, interaction, button):
         await self.move(interaction,self.index+1)
 
