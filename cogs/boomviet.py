@@ -217,8 +217,6 @@ class RewardPosterView(discord.ui.View):
                 await self.move(i,act,sel.values[0])
             select.callback=callback
             self.add_item(select)
-        self.poster=discord.ui.Button(label="Poster gốc",url=BASE,row=4)
-        self.add_item(self.poster)
 
     async def interaction_check(self,i):
         if i.user.id != self.owner:
@@ -249,7 +247,6 @@ class RewardPosterView(discord.ui.View):
         self.next.disabled=self.page==len(pages)-1
         name,top,bottom,n=pages[self.page]
         poster=machine["poster"]
-        self.poster.url=asset_url(poster.get("p") or poster["w"])
         url=asset_url(poster["w"])
         digest,height,*_=REWARD_LAYOUT[self.mid]
         async with self.cog.lock:
@@ -276,9 +273,9 @@ class RewardPosterView(discord.ui.View):
         file=await asyncio.to_thread(render_image)
         total=sum(v[2] for vals in groups.values() for v in vals)
         published=sum(v[1] for v in machine["nhom"])
-        embed=discord.Embed(title=machine["ten"],description=f"**{self.group} • {name}**\n{n} vật phẩm trên trang này.\nPoster: {total}/{published} vật phẩm công bố.",color=0x2499F5)
+        embed=discord.Embed(title=machine["ten"],description=f"**{self.group} • {name}**\n{n} vật phẩm trên trang này.\nĐã cập nhật {total}/{published} vật phẩm.",color=0x2499F5)
         embed.set_image(url="attachment://rewards.png")
-        embed.set_footer(text=f"Trang {self.page+1}/{len(pages)} • Ảnh và nhãn gốc Boom Việt")
+        embed.set_footer(text=f"Trang {self.page+1}/{len(pages)}")
         return embed,file
 
     async def move(self,i,action,value):
