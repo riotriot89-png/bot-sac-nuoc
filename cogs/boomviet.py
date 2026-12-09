@@ -11,7 +11,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://boomviet.com/client/"
 TTL = 1800
@@ -113,6 +113,47 @@ class BoomViet(commands.Cog):
                 return discord.File(out, filename="boomviet.png")
         return await asyncio.to_thread(render)
 
+    async def showcase(self, machine):
+        items = machine.get("bay", [])[:10]
+        if not items:
+            return None
+        async def get_sprite(item):
+            try:
+                art = item.get("anh") if item.get("loai") == "pet" else item
+                file = await self.crop(art)
+                try:
+                    with Image.open(file.fp) as im:
+                        return im.convert("RGBA")
+                finally:
+                    file.close()
+            except Exception:
+                log.exception("Showcase sprite failed")
+                return None
+        # Bound concurrent requests to the game website.
+        sem = asyncio.Semaphore(3)
+        async def bounded(item):
+            async with sem:
+                return await get_sprite(item)
+        sprites = await asyncio.gather(*(bounded(item) for item in items))
+        if not any(sprite is not None for sprite in sprites):
+            return None
+        def render():
+            canvas = Image.new("RGB", (1000, 400), "#10283e")
+            draw = ImageDraw.Draw(canvas)
+            font = ImageFont.load_default(size=22)
+            for i, sprite in enumerate(sprites):
+                x, y = (i % 5)*200, (i // 5)*200
+                draw.rounded_rectangle((x+7,y+7,x+193,y+193),radius=14,fill="#173c59",outline="#37bdf8",width=2)
+                if sprite is not None:
+                    sprite.thumbnail((166,145), Image.Resampling.NEAREST)
+                    canvas.paste(sprite,(x+(200-sprite.width)//2,y+12+(145-sprite.height)//2),sprite)
+                draw.text((x+100,y+174),str(i+1),font=font,anchor="mm",fill="white")
+            out = io.BytesIO()
+            canvas.save(out,format="PNG")
+            out.seek(0)
+            return discord.File(out,filename="showcase.png")
+        return await asyncio.to_thread(render)
+
     async def browse(self, interaction, category, query=""):
         await interaction.response.defer(thinking=True)
         try:
@@ -180,6 +221,19 @@ class CatalogView(discord.ui.View):
         self.select = discord.ui.Select(placeholder="Chọn nhanh", row=1)
         self.select.callback = self.choose
         self.add_item(self.select)
+        if category == "may":
+            self.remove_item(self.prev)
+            self.remove_item(self.next)
+            self.remove_item(self.select)
+            self.machine_buttons = []
+            for i, (machine, _) in enumerate(rows[:3]):
+                button = discord.ui.Button(label=str(machine["ten"])[:80], row=0)
+                async def callback(interaction, index=i):
+                    await self.move(interaction, index)
+                button.callback = callback
+                self.machine_buttons.append(button)
+                self.add_item(button)
+            self.poster.row = 1
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
@@ -188,6 +242,11 @@ class CatalogView(discord.ui.View):
         return True
 
     def controls(self):
+        if self.category == "may":
+            for i, button in enumerate(self.machine_buttons):
+                button.style = discord.ButtonStyle.primary if i == self.index else discord.ButtonStyle.secondary
+                button.disabled = i == self.index
+            return
         self.prev.disabled = self.index == 0
         self.next.disabled = self.index == len(self.rows)-1
         start = self.index // 25 * 25
@@ -202,10 +261,12 @@ class CatalogView(discord.ui.View):
         if self.category == "may":
             embed.description = str(it.get("ve",""))[:4096]
             embed.add_field(name="🎁 Nhóm phần thưởng",value="\n".join(f"**{q[0]}:** {q[1]}" for q in it.get("nhom",[]))[:1024] or "Chưa có dữ liệu",inline=False)
-            embed.add_field(name="⭐ Vật phẩm nổi bật",value=" • ".join(str(x.get("ten","")) for x in it.get("bay",[]))[:1024] or "Chưa có dữ liệu",inline=False)
+            embed.add_field(name="⭐ Vật phẩm nổi bật",value="\n".join(f"**{i+1}.** {x.get('ten','')}" for i,x in enumerate(it.get("bay",[])[:10]))[:1024] or "Chưa có dữ liệu",inline=False)
             poster = it.get("poster",{})
             self.poster.url = asset_url(poster.get("p") or poster["w"])
-            embed.set_image(url=asset_url(poster.get("w") or poster["p"]))
+            file = await self.cog.showcase(it)
+            if file:
+                embed.set_image(url="attachment://showcase.png")
         elif self.category == "nhan_vat":
             embed.description = str(it.get("mo_ta",""))[:4096]
             for key,label in [("bong","💧 Bóng nước"),("suc_no","💥 Sức nổ"),("toc_do","⚡ Tốc độ")]:
