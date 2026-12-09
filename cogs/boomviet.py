@@ -144,23 +144,6 @@ class BoomViet(commands.Cog):
             log.exception("BoomViet browse failed")
             await interaction.followup.send("Không tải được dữ liệu BoomViet. Vui lòng thử lại sau.")
 
-    @app_commands.command(name="boomviet", description="Mở thư viện BoomViet")
-    async def boomviet(self, interaction: discord.Interaction):
-        view = discord.ui.View(timeout=180)
-        for label, category in [("🎰 Máy quay","may"),("👤 Nhân vật","nhan_vat"),("🐾 Thú cưng","pet"),("🎁 Thư viện vật phẩm","vatpham")]:
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary)
-            async def callback(i, cat=category):
-                await self.browse(i, cat)
-            button.callback = callback
-            view.add_item(button)
-        view.add_item(discord.ui.Button(label="Website",url=BASE))
-        embed = discord.Embed(title="💧 THƯ VIỆN BOOM VIỆT",description="Chọn danh mục bên dưới để khám phá hình ảnh, chỉ số và phần thưởng.",color=0x2499F5)
-        await interaction.response.send_message(embed=embed,view=view)
-
-    @app_commands.command(name="mayquay", description="Xem ba máy quay thưởng")
-    async def mayquay(self, interaction: discord.Interaction):
-        await self.browse(interaction,"may")
-
     @app_commands.command(name="nhanvat", description="Tra cứu nhân vật và chỉ số")
     async def nhanvat(self, interaction: discord.Interaction, ten: str = ""):
         await self.browse(interaction,"nhan_vat",ten)
