@@ -5,18 +5,18 @@ from pathlib import Path
 
 import discord
 from discord import app_commands
+from discord.ext import commands
 
 
 # Lưu ngoài thư mục code để giữ các câu trả lời qua mỗi lần VPS cập nhật.
 DATABASE = Path.home() / "autoreplies.sqlite3"
 
 
-class Bot(discord.Client):
+class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
 
     async def setup_hook(self):
         with closing(sqlite3.connect(DATABASE)) as db:
@@ -30,6 +30,7 @@ class Bot(discord.Client):
             """)
             db.commit()
 
+        await self.load_extension("cogs.boomviet")
         await self.tree.sync()
 
     async def on_ready(self):
