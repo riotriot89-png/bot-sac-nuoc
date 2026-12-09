@@ -181,19 +181,27 @@ class BoomViet(commands.Cog):
     @app_commands.command(name="boomviet", description="Mở thư viện BoomViet")
     async def boomviet(self, interaction: discord.Interaction):
         view = discord.ui.View(timeout=180)
-        for label, category in [("🎰 Máy quay","may"),("👤 Nhân vật","nhan_vat"),("🐾 Thú cưng","pet"),("🎁 Vật phẩm nổi bật","vatpham")]:
+        for label, category in [("🥚 Đập Trứng","may:Đập Trứng"),("🎰 BingBing","may:Quay BingBing"),("💎 Bing Xu","may:Bing Xu"),("👤 Nhân vật","nhan_vat"),("🐾 Thú cưng","pet"),("🎁 Vật phẩm nổi bật","vatpham")]:
             button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary)
             async def callback(i, cat=category):
-                await self.browse(i, cat)
+                await self.browse(i, "may", cat.split(":",1)[1]) if cat.startswith("may:") else await self.browse(i, cat)
             button.callback = callback
             view.add_item(button)
         view.add_item(discord.ui.Button(label="Website",url=BASE))
         embed = discord.Embed(title="💧 THƯ VIỆN BOOM VIỆT",description="Chọn danh mục bên dưới để khám phá hình ảnh, chỉ số và phần thưởng.",color=0x2499F5)
         await interaction.response.send_message(embed=embed,view=view)
 
-    @app_commands.command(name="mayquay", description="Xem ba máy quay thưởng")
-    async def mayquay(self, interaction: discord.Interaction):
-        await self.browse(interaction,"may")
+    @app_commands.command(name="daptrung", description="Xem phần thưởng Đập Trứng")
+    async def daptrung(self, interaction: discord.Interaction):
+        await self.browse(interaction, "may", "Đập Trứng")
+
+    @app_commands.command(name="bingbing", description="Xem phần thưởng Quay BingBing")
+    async def bingbing(self, interaction: discord.Interaction):
+        await self.browse(interaction, "may", "Quay BingBing")
+
+    @app_commands.command(name="bingxu", description="Xem phần thưởng Bing Xu")
+    async def bingxu(self, interaction: discord.Interaction):
+        await self.browse(interaction, "may", "Bing Xu")
 
     @app_commands.command(name="nhanvat", description="Tra cứu nhân vật và chỉ số")
     async def nhanvat(self, interaction: discord.Interaction, ten: str = ""):
@@ -226,13 +234,13 @@ class CatalogView(discord.ui.View):
             self.remove_item(self.next)
             self.remove_item(self.select)
             self.machine_buttons = []
-            for i, (machine, _) in enumerate(rows[:3]):
-                button = discord.ui.Button(label=str(machine["ten"])[:80], row=0)
-                async def callback(interaction, index=i):
-                    await self.move(interaction, index)
-                button.callback = callback
-                self.machine_buttons.append(button)
-                self.add_item(button)
+            self.group = discord.ui.Select(placeholder="Chọn nhóm phần thưởng", row=0)
+            self.group.options = [discord.SelectOption(label="Vật phẩm nổi bật", value="featured")]
+            for i, q in enumerate(rows[0][0].get("nhom", [])[:24]):
+                self.group.options.append(discord.SelectOption(label=str(q[0])[:100], value=str(i), description=f"{q[1]} vật phẩm"[:100]))
+            self.group.callback = self.choose_group
+            self.add_item(self.group)
+            self.selected_group = "featured"
             self.poster.row = 1
 
     async def interaction_check(self, interaction):
@@ -264,9 +272,17 @@ class CatalogView(discord.ui.View):
             embed.add_field(name="⭐ Vật phẩm nổi bật",value="\n".join(f"**{i+1}.** {x.get('ten','')}" for i,x in enumerate(it.get("bay",[])[:10]))[:1024] or "Chưa có dữ liệu",inline=False)
             poster = it.get("poster",{})
             self.poster.url = asset_url(poster.get("p") or poster["w"])
-            file = await self.cog.showcase(it)
-            if file:
-                embed.set_image(url="attachment://showcase.png")
+            if self.selected_group == "featured":
+                file = await self.cog.showcase(it)
+                if file:
+                    embed.set_image(url="attachment://showcase.png")
+            else:
+                q = it["nhom"][int(self.selected_group)]
+                embed.clear_fields()
+                embed.add_field(name=str(q[0])[:256], value=f"**{q[1]} vật phẩm**", inline=False)
+                embed.add_field(name="Danh sách đầy đủ", value="Website cung cấp danh sách nhóm trong poster tổng hợp. Bấm Mở poster gốc để xem toàn bộ ảnh và tên.", inline=False)
+            for option in self.group.options:
+                option.default = option.value == self.selected_group
         elif self.category == "nhan_vat":
             embed.description = str(it.get("mo_ta",""))[:4096]
             for key,label in [("bong","💧 Bóng nước"),("suc_no","💥 Sức nổ"),("toc_do","⚡ Tốc độ")]:
@@ -301,6 +317,10 @@ class CatalogView(discord.ui.View):
             except Exception:
                 log.exception("Catalog navigation failed")
                 await interaction.followup.send("Không thể mở mục này.",ephemeral=True)
+
+    async def choose_group(self, interaction):
+        self.selected_group = self.group.values[0]
+        await self.move(interaction, 0)
 
     async def choose(self, interaction):
         await self.move(interaction,int(self.select.values[0]))
