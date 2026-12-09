@@ -256,7 +256,7 @@ class RewardPosterView(discord.ui.View):
         file=await asyncio.to_thread(render_image)
         total=sum(v[2] for vals in groups.values() for v in vals)
         published=sum(v[1] for v in machine["nhom"])
-        embed=discord.Embed(title=machine["ten"],description=f"**{self.group} • {name}**\n{n} vật phẩm trên trang này.\nĐã cập nhật {total}/{published} vật phẩm.",color=0x2499F5)
+        embed=discord.Embed(title=machine["ten"],description=f"**{self.group} • {name}**\n{n} vật phẩm trên trang này.",color=0x2499F5)
         embed.set_image(url="attachment://rewards.png")
         embed.set_footer(text=f"Trang {self.page+1}/{len(pages)}")
         return embed,file
