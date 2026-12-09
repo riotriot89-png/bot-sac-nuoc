@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -117,6 +118,12 @@ class BoomViet(commands.Cog):
         await interaction.response.defer(thinking=True)
         try:
             data, stale = await self.data("may" if category in ("may","vatpham") else "bst")
+            if category == "vatpham":
+                machines={m["id"]:m for m in data["may"] if m["id"] in REWARD_LAYOUT}
+                view=RewardPosterView(self,interaction.user.id,machines)
+                embed,file=await view.render()
+                view.message=await interaction.followup.send(embed=embed,file=file,view=view,wait=True)
+                return
             if category == "may":
                 rows = [(m, None) for m in data["may"]]
             elif category == "vatpham":
@@ -140,7 +147,7 @@ class BoomViet(commands.Cog):
     @app_commands.command(name="boomviet", description="Mở thư viện BoomViet")
     async def boomviet(self, interaction: discord.Interaction):
         view = discord.ui.View(timeout=180)
-        for label, category in [("🎰 Máy quay","may"),("👤 Nhân vật","nhan_vat"),("🐾 Thú cưng","pet"),("🎁 Vật phẩm nổi bật","vatpham")]:
+        for label, category in [("🎰 Máy quay","may"),("👤 Nhân vật","nhan_vat"),("🐾 Thú cưng","pet"),("🎁 Thư viện vật phẩm","vatpham")]:
             button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary)
             async def callback(i, cat=category):
                 await self.browse(i, cat)
@@ -162,9 +169,153 @@ class BoomViet(commands.Cog):
     async def thucung(self, interaction: discord.Interaction, ten: str = ""):
         await self.browse(interaction,"pet",ten)
 
-    @app_commands.command(name="vatpham", description="Tìm vật phẩm nổi bật trong máy quay")
-    async def vatpham(self, interaction: discord.Interaction, ten: str = ""):
-        await self.browse(interaction,"vatpham",ten)
+    @app_commands.command(name="vatpham", description="Xem thư viện vật phẩm của ba máy quay")
+    async def vatpham(self, interaction: discord.Interaction):
+        await self.browse(interaction,"vatpham")
+
+
+
+# Verified poster row geometry: (first y, item count, columns, row pitch, crop height).
+REWARD_LAYOUT = {
+    "dap_trung": ("6f15458018a4cb203798fbeeb0ea289dd4f7a9dcab9ece792d1f1ffcdea469eb",10708,
+        [(306,32),(1172,55),(2530,26),(3232,17),(3770,36),(4800,20)],
+        [(5370,9),(5862,5),(6140,4),(6418,23)],
+        [(7376,10),(7650,33),(8152,38),(8768,70),(9726,66)]),
+    "bingbing": ("db70e7a220a32a3ef14e17a7bea074ae137406e4a5b74a246483e6a657d0c767",10494,
+        [(306,32),(1172,55),(2530,26),(3232,17),(3770,36),(4800,20)],
+        [(5370,6),(5648,5),(5926,4),(6204,23)],
+        [(7162,10),(7436,33),(7938,38),(8554,70),(9512,66)]),
+    "bing_xu": ("631124a6ae69bc1cf87d3f7d99857aa902ec79b100116e5367babf8cfca923d9",15350,
+        [(306,65),(1992,108),(4662,54),(6020,33),(6886,72),(8736,40)],
+        [(9798,7),(10290,10),(10782,4),(11060,23)],
+        [(12018,8),(12178,30),(12680,37),(13296,58),(14140,83)])
+}
+
+def reward_groups(mid):
+    _,_,clothes,other,decor = REWARD_LAYOUT[mid]
+    return {
+        "Trang phục mới": [(n,*v,7,164,163) for n,v in zip(("Cánh","Hiệu ứng","Mũ & tóc","Áo","Tóc theo nhân vật","Áo theo nhân vật"),clothes)],
+        **{n:[(n,*v,6,214,198)] for n,v in zip(("Thú cưng","Bóng nước","Thẻ Vàng/EXP","Vật phẩm trận"),other)},
+        "Trang trí ô": [(n,*v,9,114,110) for n,v in zip(("Pháo mừng","Hiệu ứng ô","Đồ trang trí","Cờ","Nền ô"),decor)]
+    }
+
+class RewardPosterView(discord.ui.View):
+    def __init__(self,cog,owner,machines):
+        super().__init__(timeout=300)
+        self.cog,self.owner,self.machines=cog,owner,machines
+        self.mid="dap_trung"
+        self.group="Trang phục mới"
+        self.sub="all"
+        self.page=0
+        self.message=None
+        self.busy=asyncio.Lock()
+        self.machine_select=discord.ui.Select(placeholder="Chọn máy quay",row=0)
+        self.group_select=discord.ui.Select(placeholder="Danh mục chính",row=1)
+        self.sub_select=discord.ui.Select(placeholder="Danh mục phụ",row=2)
+        for select,action in ((self.machine_select,"machine"),(self.group_select,"group"),(self.sub_select,"sub")):
+            async def callback(i,sel=select,act=action):
+                await self.move(i,act,sel.values[0])
+            select.callback=callback
+            self.add_item(select)
+        self.poster=discord.ui.Button(label="Poster gốc",url=BASE,row=4)
+        self.add_item(self.poster)
+
+    async def interaction_check(self,i):
+        if i.user.id != self.owner:
+            await i.response.send_message("Hãy dùng /vatpham để mở thư viện riêng.",ephemeral=True)
+            return False
+        return True
+
+    async def render(self):
+        groups=reward_groups(self.mid)
+        machine=self.machines[self.mid]
+        self.machine_select.options=[discord.SelectOption(label=self.machines[k]["ten"],value=k,default=k==self.mid) for k in REWARD_LAYOUT]
+        self.group_select.options=[discord.SelectOption(label=k,value=k,default=k==self.group,description=str(sum(v[2] for v in vals))+" vật phẩm") for k,vals in groups.items()]
+        sections=groups[self.group]
+        self.sub_select.options=[discord.SelectOption(label="Tất cả",value="all",default=self.sub=="all")]+[discord.SelectOption(label=v[0],value=v[0],default=self.sub==v[0]) for v in sections]
+        self.sub_select.disabled=len(sections)==1
+        pages=[]
+        for name,y,count,cols,pitch,height in sections:
+            if self.sub!="all" and name!=self.sub:
+                continue
+            # Keep complete original rows and their printed labels.
+            for offset in range(0,count,cols*2):
+                n=min(cols*2,count-offset)
+                top=y+(offset//cols)*pitch
+                bottom=top+((n-1)//cols)*pitch+height
+                pages.append((name,top,bottom,n))
+        self.page=max(0,min(self.page,len(pages)-1))
+        self.prev.disabled=self.page==0
+        self.next.disabled=self.page==len(pages)-1
+        name,top,bottom,n=pages[self.page]
+        poster=machine["poster"]
+        self.poster.url=asset_url(poster.get("p") or poster["w"])
+        url=asset_url(poster["w"])
+        digest,height,*_=REWARD_LAYOUT[self.mid]
+        async with self.cog.lock:
+            key="reward:"+url
+            cached=self.cog.cache.get(key)
+            if cached and time.monotonic()-cached[0]<TTL:
+                raw=cached[1]
+            else:
+                raw=await self.cog.download(url)
+                if hashlib.sha256(raw).hexdigest()!=digest:
+                    raise ValueError("Poster changed")
+                for k in list(self.cog.cache):
+                    if k.startswith("reward:") and time.monotonic()-self.cog.cache[k][0]>=TTL:
+                        del self.cog.cache[k]
+                self.cog.cache[key]=(time.monotonic(),raw)
+        def render_image():
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.size!=(1080,height):
+                    raise ValueError("Poster size changed")
+                out=io.BytesIO()
+                im.crop((0,top,1080,bottom)).save(out,format="PNG")
+                out.seek(0)
+                return discord.File(out,filename="rewards.png")
+        file=await asyncio.to_thread(render_image)
+        total=sum(v[2] for vals in groups.values() for v in vals)
+        published=sum(v[1] for v in machine["nhom"])
+        embed=discord.Embed(title=machine["ten"],description=f"**{self.group} • {name}**\n{n} vật phẩm trên trang này.\nPoster: {total}/{published} vật phẩm công bố.",color=0x2499F5)
+        embed.set_image(url="attachment://rewards.png")
+        embed.set_footer(text=f"Trang {self.page+1}/{len(pages)} • Ảnh và nhãn gốc Boom Việt")
+        return embed,file
+
+    async def move(self,i,action,value):
+        await i.response.defer()
+        async with self.busy:
+            if action=="machine":
+                self.mid,self.group,self.sub,self.page=value,"Trang phục mới","all",0
+            elif action=="group":
+                self.group,self.sub,self.page=value,"all",0
+            elif action=="sub":
+                self.sub,self.page=value,0
+            else:
+                self.page+=value
+            try:
+                embed,file=await self.render()
+                await i.edit_original_response(embed=embed,view=self,attachments=[file])
+            except Exception:
+                log.exception("Reward poster navigation failed")
+                await i.followup.send("Không tải được poster hoặc poster đã thay đổi.",ephemeral=True)
+
+    @discord.ui.button(label="◀ Trước",style=discord.ButtonStyle.secondary,row=3)
+    async def prev(self,i,button):
+        await self.move(i,"page",-1)
+
+    @discord.ui.button(label="Sau ▶",style=discord.ButtonStyle.primary,row=3)
+    async def next(self,i,button):
+        await self.move(i,"page",1)
+
+    async def on_timeout(self):
+        for item in self.children:
+            if not isinstance(item,discord.ui.Button) or item.url is None:
+                item.disabled=True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 class CatalogView(discord.ui.View):
