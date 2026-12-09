@@ -145,12 +145,12 @@ class BoomViet(commands.Cog):
             await interaction.followup.send("Không tải được dữ liệu BoomViet. Vui lòng thử lại sau.")
 
     @app_commands.command(name="nhanvat", description="Tra cứu nhân vật và chỉ số")
-    async def nhanvat(self, interaction: discord.Interaction, ten: str = ""):
-        await self.browse(interaction,"nhan_vat",ten)
+    async def nhanvat(self, interaction: discord.Interaction):
+        await self.browse(interaction,"nhan_vat")
 
     @app_commands.command(name="thucung", description="Tra cứu thú cưng và kỹ năng")
-    async def thucung(self, interaction: discord.Interaction, ten: str = ""):
-        await self.browse(interaction,"pet",ten)
+    async def thucung(self, interaction: discord.Interaction):
+        await self.browse(interaction,"pet")
 
     @app_commands.command(name="vatpham", description="Xem thư viện vật phẩm của ba máy quay")
     async def vatpham(self, interaction: discord.Interaction):
