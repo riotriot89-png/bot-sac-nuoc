@@ -49,9 +49,16 @@ class Giveaway(commands.Cog):
 
     def embed(self, row):
         e = discord.Embed(title=row["title"], description=row["description"], color=row["color"])
-        e.add_field(name="Kết thúc", value=f'<t:{row["ends"]}:F> (<t:{row["ends"]}:R>)', inline=False)
+        if row["status"]:
+            e.title = ("[ĐÃ HỦY] " if row["status"] == 3 else "[ĐÃ KẾT THÚC] ") + row["title"]
+            e.title = e.title[:256]
+            e.color = discord.Color.dark_grey()
+            e.add_field(name="Trạng thái", value="Đã hủy" if row["status"] == 3 else "Đã kết thúc", inline=False)
+        else:
+            e.add_field(name="Kết thúc", value=f'<t:{row["ends"]}:F> (<t:{row["ends"]}:R>)', inline=False)
         e.add_field(name="Số người trúng", value=str(row["winners"]))
-        e.add_field(name="Cách tham gia", value=f"Thả reaction {row['emoji']}")
+        if not row["status"]:
+            e.add_field(name="Cách tham gia", value=f"Thả reaction {row['emoji']}")
         if row["banner"]:
             e.set_image(url=row["banner"])
         if row["footer"]:
