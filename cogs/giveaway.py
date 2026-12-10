@@ -28,6 +28,8 @@ class Giveaway(commands.Cog):
                 result TEXT DEFAULT ''
             )""")
             db.execute("CREATE TABLE IF NOT EXISTS giveaway_config (guild INTEGER PRIMARY KEY, event_channel INTEGER, result_channel INTEGER, style TEXT DEFAULT '{}')")
+            if "emoji" not in [col[1] for col in db.execute("PRAGMA table_info(giveaways)")]:
+                db.execute("ALTER TABLE giveaways ADD COLUMN emoji TEXT NOT NULL DEFAULT '🎉'")
             db.commit()
 
     def db(self, sql, args=(), write=False):
@@ -49,7 +51,7 @@ class Giveaway(commands.Cog):
         e = discord.Embed(title=row["title"], description=row["description"], color=row["color"])
         e.add_field(name="Kết thúc", value=f'<t:{row["ends"]}:F> (<t:{row["ends"]}:R>)', inline=False)
         e.add_field(name="Số người trúng", value=str(row["winners"]))
-        e.add_field(name="Cách tham gia", value=f"Thả reaction {REACTION}")
+        e.add_field(name="Cách tham gia", value=f"Thả reaction {row['emoji']}")
         if row["banner"]:
             e.set_image(url=row["banner"])
         if row["footer"]:
@@ -62,40 +64,49 @@ class Giveaway(commands.Cog):
         rows = self.db("SELECT * FROM giveaway_config WHERE guild=?", (guild,))
         return dict(rows[0]) if rows else None
 
-    @app_commands.command(description="Thiết lập kênh minigame và kênh công bố kết quả")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def setminigame(self, i: discord.Interaction, kenh_event: discord.TextChannel, kenh_ketqua: discord.TextChannel):
-        self.db("INSERT INTO giveaway_config (guild,event_channel,result_channel) VALUES (?,?,?) ON CONFLICT(guild) DO UPDATE SET event_channel=excluded.event_channel,result_channel=excluded.result_channel", (i.guild_id,kenh_event.id,kenh_ketqua.id), True)
-        await i.response.send_message(f"Event: {kenh_event.mention} | Kết quả: {kenh_ketqua.mention}", ephemeral=True)
-
-    @app_commands.command(description="Chỉnh giao diện mặc định của event hoặc thông báo kết quả")
+    @app_commands.command(description="Cài đặt kênh và giao diện minigame")
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.choices(loai=[app_commands.Choice(name="Bài minigame",value="event"),app_commands.Choice(name="Thông báo kết quả",value="result")])
-    async def minigameembed(self, i: discord.Interaction, loai: app_commands.Choice[str], tieude: str=None, noidung: str=None, mau: str=None, banner: str=None, footer: str=None):
-        cfg = self.settings(i.guild_id)
-        if not cfg:
-            return await i.response.send_message("Chạy /setminigame trước.", ephemeral=True)
-        styles = json.loads(cfg["style"])
-        s = styles.get(loai.value, {})
-        for key,val in [("title",tieude),("description",noidung),("color",mau),("banner",banner),("footer",footer)]:
-            if val:
-                s[key] = "" if key=="banner" and val.lower()=="none" else val
-        try:
-            color = self.validate(s.get("title","MINIGAME BOOM VIỆT"),s.get("description",""),s.get("color","#5865F2"),s.get("banner",""),s.get("footer",""))
-        except ValueError as e:
-            return await i.response.send_message(str(e), ephemeral=True)
-        styles[loai.value] = s
-        self.db("UPDATE giveaway_config SET style=? WHERE guild=?", (json.dumps(styles,ensure_ascii=False),i.guild_id),True)
-        e = discord.Embed(title=s.get("title","MINIGAME BOOM VIỆT"),description=s.get("description","").replace("\\n","\n"),color=color)
-        if s.get("banner"):
-            e.set_image(url=s["banner"])
-        if s.get("footer"):
-            e.set_footer(text=s["footer"])
-        await i.response.send_message("Đã lưu giao diện mặc định. Dùng /minigameedit để sửa bài đang chạy.",embed=e,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+    async def setminigame(self, i: discord.Interaction, kenh_event: str=None, kenh_ketqua: str=None, loai: app_commands.Choice[str]=None, tieude: str=None, noidung: str=None, mau: str=None, banner: str=None, footer: str=None):
+        await i.response.defer(ephemeral=True)
+        async with self.lock:
+            cfg = self.settings(i.guild_id) or {}
+            ids = []
+            for val,key in [(kenh_event,"event_channel"),(kenh_ketqua,"result_channel")]:
+                if val and val.strip():
+                    match = re.fullmatch(r"(?:<#(\d+)>|(\d+))",val.strip())
+                    if not match:
+                        return await i.followup.send("Nhập ID kênh hoặc #mention kênh.",ephemeral=True)
+                    cid = int(match.group(1) or match.group(2))
+                else:
+                    cid = cfg.get(key)
+                if not cid:
+                    return await i.followup.send("Cần thiết lập cả hai kênh lần đầu.",ephemeral=True)
+                try:
+                    ch = i.guild.get_channel(cid) or await i.guild.fetch_channel(cid)
+                except discord.HTTPException:
+                    return await i.followup.send("Không tìm thấy kênh hoặc bot không có quyền.",ephemeral=True)
+                if not isinstance(ch,discord.TextChannel):
+                    return await i.followup.send("Chọn kênh văn bản hoặc thông báo.",ephemeral=True)
+                perms = ch.permissions_for(i.guild.me)
+                if not (perms.view_channel and perms.send_messages and perms.embed_links and (key!="event_channel" or (perms.add_reactions and perms.read_message_history))):
+                    return await i.followup.send("Bot thiếu quyền tại kênh đã chọn.",ephemeral=True)
+                ids.append(cid)
+            styles = json.loads(cfg.get("style","{}"))
+            kind = loai.value if loai else "event"
+            s = styles.get(kind,{})
+            for key,val in [("title",tieude),("description",noidung),("color",mau),("banner",banner),("footer",footer)]:
+                if val and val.strip():
+                    s[key] = "" if key=="banner" and val.lower()=="none" else val
+            try:
+                self.validate(s.get("title","MINIGAME BOOM VIỆT"),s.get("description",""),s.get("color","#5865F2"),s.get("banner",""),s.get("footer",""))
+            except ValueError as e:
+                return await i.followup.send(str(e),ephemeral=True)
+            styles[kind]=s
+            self.db("INSERT INTO giveaway_config (guild,event_channel,result_channel,style) VALUES (?,?,?,?) ON CONFLICT(guild) DO UPDATE SET event_channel=excluded.event_channel,result_channel=excluded.result_channel,style=excluded.style",(i.guild_id,*ids,json.dumps(styles,ensure_ascii=False)),True)
+        await i.followup.send(f"Đã lưu cấu hình. Event: <#{ids[0]}> | Kết quả: <#{ids[1]}>",ephemeral=True)
 
     def parse_time(self, value):
         return int(datetime.strptime(value, "%d/%m/%Y %H:%M").replace(tzinfo=VN).timestamp())
@@ -114,19 +125,19 @@ class Giveaway(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(ketthuc="Ngày giờ Việt Nam, DD/MM/YYYY HH:MM", soluong="Số người trúng thưởng")
-    async def minigame(self, i: discord.Interaction, ketthuc: str, soluong: app_commands.Range[int,1,50], tieude: str=None, noidung: str=None, mau: str=None, banner: str=None, footer: str=None, kenh: discord.TextChannel=None):
+    async def minigame(self, i: discord.Interaction, ketthuc: str, soluong: app_commands.Range[int,1,50], noidung: str, emoji: str="🎉"):
         cfg = self.settings(i.guild_id)
         if not cfg:
             return await i.response.send_message("Chạy /setminigame trước.", ephemeral=True)
-        kenh = kenh or i.guild.get_channel(cfg["event_channel"])
+        kenh = i.guild.get_channel(cfg["event_channel"])
         if not isinstance(kenh, discord.TextChannel):
             return await i.response.send_message("Kênh event không hợp lệ.", ephemeral=True)
         s = json.loads(cfg["style"]).get("event", {})
-        tieude = tieude or s.get("title","MINIGAME BOOM VIỆT")
+        tieude = s.get("title","MINIGAME BOOM VIỆT")
         noidung = noidung or s.get("description","Thả reaction để tham gia nhận quà!")
-        mau = mau or s.get("color","#5865F2")
-        banner = banner or s.get("banner","")
-        footer = footer or s.get("footer","BOOM VIỆT • Minigame")
+        mau = s.get("color","#5865F2")
+        banner = s.get("banner","")
+        footer = s.get("footer","BOOM VIỆT • Minigame")
         try:
             ends = self.parse_time(ketthuc)
             if ends <= datetime.now(timezone.utc).timestamp():
@@ -135,46 +146,19 @@ class Giveaway(commands.Cog):
         except ValueError as e:
             return await i.response.send_message(f"Kiểm tra lại dữ liệu: {e}", ephemeral=True)
         await i.response.defer(ephemeral=True)
-        row = dict(title=tieude,description=noidung.replace("\\n","\n"),ends=ends,winners=soluong,color=color,banner=banner,footer=footer,status=0)
+        emoji = emoji.strip()
+        row = dict(emoji=emoji,title=tieude,description=noidung.replace("\\n","\n"),ends=ends,winners=soluong,color=color,banner=banner,footer=footer,status=0)
         msg = await kenh.send(embed=self.embed(row), allowed_mentions=discord.AllowedMentions.none())
         try:
-            await msg.add_reaction(REACTION)
-            self.db("INSERT INTO giveaways (message,guild,channel,ends,winners,title,description,color,banner,footer) VALUES (?,?,?,?,?,?,?,?,?,?)",(msg.id,i.guild_id,kenh.id,ends,soluong,tieude,row["description"],color,banner,footer),True)
+            await msg.add_reaction(discord.PartialEmoji.from_str(emoji))
+            self.db("INSERT INTO giveaways (message,guild,channel,ends,winners,title,description,color,banner,footer,emoji) VALUES (?,?,?,?,?,?,?,?,?,?,?)",(msg.id,i.guild_id,kenh.id,ends,soluong,tieude,row["description"],color,banner,footer,emoji),True)
+        except discord.HTTPException:
+            await msg.delete()
+            return await i.followup.send("Emoji không hợp lệ hoặc bot không có quyền thêm reaction.",ephemeral=True)
         except Exception:
             await msg.delete()
             raise
         await i.followup.send(f"Đã tạo minigame: {msg.jump_url}\nID: `{msg.id}`", ephemeral=True)
-
-    @app_commands.command(description="Sửa embed hoặc thời gian minigame đang chạy")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def minigameedit(self, i: discord.Interaction, id_tinnhan: str, tieude: str=None, noidung: str=None, mau: str=None, banner: str=None, footer: str=None, ketthuc: str=None, soluong: app_commands.Range[int,1,50]=None):
-        await i.response.defer(ephemeral=True)
-        async with self.lock:
-            rows = self.db("SELECT * FROM giveaways WHERE message=? AND guild=? AND status=0",(id_tinnhan,i.guild_id))
-            if not rows:
-                return await i.followup.send("Không tìm thấy minigame đang chạy.", ephemeral=True)
-            row = dict(rows[0])
-            if row["ends"] <= datetime.now(timezone.utc).timestamp():
-                return await i.followup.send("Minigame đã hết giờ.", ephemeral=True)
-            for key,val in [("title",tieude),("description",noidung),("banner",banner),("footer",footer),("winners",soluong)]:
-                if val is not None and val != "":
-                    row[key] = "" if key=="banner" and val.lower()=="none" else val
-            try:
-                row["color"] = self.validate(row["title"],row["description"],mau or f'{row["color"]:06x}',row["banner"],row["footer"])
-                if ketthuc:
-                    row["ends"] = self.parse_time(ketthuc)
-                    if row["ends"] <= datetime.now(timezone.utc).timestamp():
-                        raise ValueError("Thời gian phải ở tương lai.")
-            except ValueError as e:
-                return await i.followup.send(str(e), ephemeral=True)
-            row["description"] = row["description"].replace("\\n","\n")
-            ch = self.bot.get_channel(row["channel"]) or await self.bot.fetch_channel(row["channel"])
-            msg = await ch.fetch_message(row["message"])
-            await msg.edit(embed=self.embed(row))
-            self.db("UPDATE giveaways SET title=?,description=?,color=?,banner=?,footer=?,ends=?,winners=? WHERE message=?",tuple(row[k] for k in ("title","description","color","banner","footer","ends","winners","message")),True)
-        await i.followup.send("Đã cập nhật bài minigame.", ephemeral=True)
 
     @tasks.loop(seconds=15)
     async def scheduler(self):
@@ -195,7 +179,7 @@ class Giveaway(commands.Cog):
         ch = self.bot.get_channel(row["channel"]) or await self.bot.fetch_channel(row["channel"])
         msg = await ch.fetch_message(row["message"])
         if row["status"] == 0:
-            reaction = next((r for r in msg.reactions if str(r.emoji)==REACTION),None)
+            reaction = next((r for r in msg.reactions if str(r.emoji)==row["emoji"] or (getattr(r.emoji,"id",None) is not None and getattr(r.emoji,"id",None)==discord.PartialEmoji.from_str(row["emoji"]).id)),None)
             users = [u.id async for u in reaction.users(limit=None) if not u.bot] if reaction else []
             winners = random.SystemRandom().sample(users,min(len(users),row["winners"]))
             row["result"] = ", ".join(f"<@{u}>" for u in winners) or "Không có người tham gia hợp lệ."
