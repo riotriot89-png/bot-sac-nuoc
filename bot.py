@@ -31,6 +31,7 @@ class Bot(commands.Bot):
             db.commit()
 
         await self.load_extension("cogs.boomviet")
+        await self.load_extension("cogs.ticket")
         await self.tree.sync()
 
     async def on_ready(self):
