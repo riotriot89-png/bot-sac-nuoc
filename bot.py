@@ -32,6 +32,7 @@ class Bot(commands.Bot):
 
         await self.load_extension("cogs.boomviet")
         await self.load_extension("cogs.ticket")
+        await self.load_extension("cogs.giveaway")
         await self.tree.sync()
 
     async def on_ready(self):
