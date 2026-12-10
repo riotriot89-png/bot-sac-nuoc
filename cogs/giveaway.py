@@ -219,7 +219,7 @@ class Giveaway(commands.Cog):
             e.set_image(url=s["banner"])
         if s.get("footer"):
             e.set_footer(text=s["footer"])
-        await dest.send(content=f'{row["result"]}\n{msg.jump_url}',embed=e,allowed_mentions=discord.AllowedMentions(users=True,roles=False,everyone=False))
+        await dest.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
         self.db("UPDATE giveaways SET status=2 WHERE message=?",(row["message"],),True)
 
     @app_commands.command(description="Hủy minigame đang chạy")
