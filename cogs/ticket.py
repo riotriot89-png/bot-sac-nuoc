@@ -1,4 +1,6 @@
 import asyncio
+import json
+import re
 import sqlite3
 from pathlib import Path
 from contextlib import closing
@@ -12,13 +14,46 @@ OPTIONS = ["Báo lỗi game", "Hỗ trợ tài khoản", "Hỗ trợ nạp thẻ
 
 
 class Panel(discord.ui.View):
-    def __init__(self, cog):
+    def __init__(self, cog, options=None):
         super().__init__(timeout=None)
         self.cog = cog
+        if options:
+            self.select.options = [discord.SelectOption(label=x) for x in options]
 
     @discord.ui.select(custom_id="boom:ticket:create", placeholder="Chọn danh mục hỗ trợ", options=[discord.SelectOption(label=x) for x in OPTIONS])
     async def select(self, interaction, select):
         await self.cog.open_ticket(interaction, select.values[0])
+
+
+class SaveStyle(discord.ui.View):
+    def __init__(self, cog, owner, style):
+        super().__init__(timeout=300)
+        self.cog, self.owner, self.style = cog, owner, style
+
+    @discord.ui.button(label="Lưu thay đổi", style=discord.ButtonStyle.success)
+    async def save(self, i, button):
+        if i.user.id != self.owner or not i.permissions.manage_guild:
+            return await i.response.send_message("Không có quyền.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with self.cog.lock:
+            row = self.cog.query("SELECT channel,message FROM ticket_panel WHERE guild=?", (i.guild_id,))
+            if row:
+                try:
+                    ch = i.guild.get_channel(row[0]) or await i.guild.fetch_channel(row[0])
+                    msg = await ch.fetch_message(row[1])
+                    await msg.edit(embed=self.cog.make_embed(self.style), view=Panel(self.cog, self.style["options"]))
+                except discord.HTTPException:
+                    return await i.followup.send("Không cập nhật được bảng cũ. Kiểm tra quyền bot hoặc chạy lại /setticket.", ephemeral=True)
+            self.cog.query("INSERT OR REPLACE INTO ticket_style VALUES (?,?)", (i.guild_id,json.dumps(self.style, ensure_ascii=False)), True)
+        self.stop()
+        await i.edit_original_response(content="Đã lưu và cập nhật bảng." if row else "Đã lưu. Chạy /setticket để tạo bảng có giao diện mới.", view=None)
+
+    @discord.ui.button(label="Hủy", style=discord.ButtonStyle.secondary)
+    async def cancel(self, i, button):
+        if i.user.id != self.owner:
+            return await i.response.send_message("Không có quyền.", ephemeral=True)
+        self.stop()
+        await i.response.edit_message(content="Đã hủy.", view=None)
 
 
 class Controls(discord.ui.View):
@@ -41,6 +76,8 @@ class Ticket(commands.Cog):
         self.lock = asyncio.Lock()
         with closing(sqlite3.connect(DB)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS ticket_style (guild INTEGER PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ticket_panel (guild INTEGER PRIMARY KEY, channel INTEGER, message INTEGER);
             CREATE TABLE IF NOT EXISTS config (guild INTEGER PRIMARY KEY, role INTEGER, category INTEGER, log INTEGER);
             CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, owner INTEGER, channel INTEGER UNIQUE, kind TEXT, staff INTEGER, closed INTEGER DEFAULT 0);
             """)
@@ -83,10 +120,57 @@ class Ticket(commands.Cog):
             return await i.response.send_message("Chọn role hỗ trợ riêng.", ephemeral=True)
         await i.response.defer(ephemeral=True)
         self.query("INSERT OR REPLACE INTO config VALUES (?,?,?,?)", (i.guild_id, role.id, danh_muc.id, None), True)
-        embed = discord.Embed(title="TRUNG TÂM HỖ TRỢ BOOM VIỆT", description="Bạn đang gặp vấn đề trong quá trình trải nghiệm game? Chọn danh mục bên dưới để tạo phiếu hỗ trợ riêng tư.", color=0x5865F2)
-        embed.set_footer(text="BOOM VIỆT • Hỗ trợ người chơi")
-        await kenh.send(embed=embed, view=self.panel)
+        s = self.style(i.guild_id)
+        msg = await kenh.send(embed=self.make_embed(s), view=Panel(self, s["options"]))
+        self.query("INSERT OR REPLACE INTO ticket_panel VALUES (?,?,?)", (i.guild_id, kenh.id, msg.id), True)
         await i.followup.send("Đã thiết lập bảng ticket.", ephemeral=True)
+
+    def style(self, guild):
+        s = dict(title="TRUNG TÂM HỖ TRỢ BOOM VIỆT", description="Chọn danh mục bên dưới để tạo phiếu hỗ trợ riêng tư.", color=0x5865F2, banner="", thumbnail="", footer="BOOM VIỆT • Hỗ trợ người chơi", welcome="Vui lòng mô tả vấn đề.", options=OPTIONS)
+        row = self.query("SELECT data FROM ticket_style WHERE guild=?", (guild,))
+        if row:
+            s.update(json.loads(row[0]))
+        return s
+
+    def make_embed(self, s):
+        e = discord.Embed(title=s["title"], description=s["description"], color=s["color"])
+        if s["footer"]:
+            e.set_footer(text=s["footer"])
+        if s["banner"]:
+            e.set_image(url=s["banner"])
+        if s["thumbnail"]:
+            e.set_thumbnail(url=s["thumbnail"])
+        return e
+
+    @app_commands.command(description="Tùy chỉnh và xem trước bảng ticket")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def ticketembed(self, i: discord.Interaction, tieude: str = None, noidung: str = None, mau: str = None, banner: str = None, thumbnail: str = None, footer: str = None, chaomung: str = None, danhmuc: str = None):
+        s = self.style(i.guild_id)
+        for key, value, limit in [("title",tieude,256),("description",noidung,3500),("footer",footer,1000),("welcome",chaomung,3000)]:
+            if value is not None:
+                if len(value) > limit:
+                    return await i.response.send_message(f"Nội dung quá dài: {key}.", ephemeral=True)
+                s[key] = value.replace("\\n", "\n")
+        if mau is not None:
+            if not re.fullmatch(r"#?[0-9a-fA-F]{6}", mau):
+                return await i.response.send_message("Màu phải có dạng #5865F2.", ephemeral=True)
+            s["color"] = int(mau.lstrip("#"), 16)
+        for key, value in [("banner",banner),("thumbnail",thumbnail)]:
+            if value is not None:
+                if value.lower() == "none":
+                    s[key] = ""
+                elif re.fullmatch(r"https?://[^\s]+", value) and len(value) <= 2048:
+                    s[key] = value
+                else:
+                    return await i.response.send_message("Ảnh cần URL HTTP/HTTPS hoặc none để xóa.", ephemeral=True)
+        if danhmuc is not None:
+            opts = [x.strip() for x in danhmuc.split("|") if x.strip()]
+            if not 1 <= len(opts) <= 25 or any(len(x)>100 for x in opts) or len(set(opts)) != len(opts):
+                return await i.response.send_message("Nhập 1–25 danh mục khác nhau, cách nhau bằng |.", ephemeral=True)
+            s["options"] = opts
+        await i.response.send_message("Xem trước bảng ticket. Danh mục: " + discord.utils.escape_markdown(" | ".join(s["options"]))[:1500], embed=self.make_embed(s), view=SaveStyle(self, i.user.id, s), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     async def open_ticket(self, i, kind):
         await i.response.defer(ephemeral=True)
@@ -107,7 +191,7 @@ class Ticket(commands.Cog):
             try:
                 num = self.query("INSERT INTO tickets (guild,owner,channel,kind) VALUES (?,?,?,?)", (i.guild_id,i.user.id,ch.id,kind), True)
                 await ch.edit(name=f"ticket-{num:04d}")
-                await ch.send(f"{i.user.mention} {role.mention}", embed=discord.Embed(title=f"PHIẾU HỖ TRỢ #{num:04d}", description=f"Danh mục: **{kind}**\nVui lòng mô tả vấn đề. Không gửi mật khẩu hoặc OTP.", color=0x5865F2), view=self.controls, allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
+                await ch.send(f"{i.user.mention} {role.mention}", embed=discord.Embed(title=f"PHIẾU HỖ TRỢ #{num:04d}", description=f"Danh mục: **{kind}**\n{self.style(i.guild_id)['welcome']}\nKhông gửi mật khẩu hoặc OTP.", color=self.style(i.guild_id)["color"]), view=self.controls, allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
             except Exception:
                 await ch.delete()
                 self.query("UPDATE tickets SET closed=1 WHERE channel=?", (ch.id,), True)
