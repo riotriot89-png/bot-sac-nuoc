@@ -124,8 +124,8 @@ class Giveaway(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(ketthuc="Ngày giờ Việt Nam, DD/MM/YYYY HH:MM", soluong="Số người trúng thưởng")
-    async def minigame(self, i: discord.Interaction, ketthuc: str, soluong: app_commands.Range[int,1,50], noidung: str, emoji: str="🎉"):
+    @app_commands.describe(thoigian="Số giờ đếm ngược (ví dụ 1 hoặc 0.5)", soluong="Số người trúng thưởng")
+    async def minigame(self, i: discord.Interaction, thoigian: app_commands.Range[float, 0.01, 720], soluong: app_commands.Range[int,1,50], noidung: str, emoji: str="🎉"):
         cfg = self.settings(i.guild_id)
         if not cfg:
             return await i.response.send_message("Chạy /setminigame trước.", ephemeral=True)
@@ -139,7 +139,7 @@ class Giveaway(commands.Cog):
         banner = s.get("banner","")
         footer = s.get("footer","BOOM VIỆT • Minigame")
         try:
-            ends = self.parse_time(ketthuc)
+            ends = int(datetime.now(timezone.utc).timestamp() + thoigian * 3600)
             if ends <= datetime.now(timezone.utc).timestamp():
                 raise ValueError("Thời gian kết thúc phải ở tương lai.")
             color = self.validate(tieude,noidung,mau,banner,footer)
