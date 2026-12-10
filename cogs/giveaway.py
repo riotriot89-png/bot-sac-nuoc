@@ -124,8 +124,8 @@ class Giveaway(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(thoigian="Số giờ đếm ngược (ví dụ 1 hoặc 0.5)", soluong="Số người trúng thưởng")
-    async def minigame(self, i: discord.Interaction, thoigian: app_commands.Range[float, 0.01, 720], soluong: app_commands.Range[int,1,50], noidung: str, emoji: str="🎉"):
+    @app_commands.describe(thoigian="Thời gian đếm ngược: 1p, 30p, 2h, 1h30p", soluong="Số người trúng thưởng")
+    async def minigame(self, i: discord.Interaction, thoigian: str, soluong: app_commands.Range[int,1,50], noidung: str, emoji: str="🎉"):
         cfg = self.settings(i.guild_id)
         if not cfg:
             return await i.response.send_message("Chạy /setminigame trước.", ephemeral=True)
@@ -139,7 +139,14 @@ class Giveaway(commands.Cog):
         banner = s.get("banner","")
         footer = s.get("footer","BOOM VIỆT • Minigame")
         try:
-            ends = int(datetime.now(timezone.utc).timestamp() + thoigian * 3600)
+            value = thoigian.strip().lower().replace(" ", "")
+            match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)p)?", value)
+            if not match or not any(match.groups()):
+                raise ValueError("Nhập thời gian như 1p, 30p, 2h hoặc 1h30p.")
+            seconds = int(match.group(1) or 0)*3600 + int(match.group(2) or 0)*60
+            if not 60 <= seconds <= 30*86400:
+                raise ValueError("Thời gian từ 1 phút đến 30 ngày.")
+            ends = int(datetime.now(timezone.utc).timestamp() + seconds)
             if ends <= datetime.now(timezone.utc).timestamp():
                 raise ValueError("Thời gian kết thúc phải ở tương lai.")
             color = self.validate(tieude,noidung,mau,banner,footer)
