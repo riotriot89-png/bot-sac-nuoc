@@ -162,7 +162,7 @@ class Giveaway(commands.Cog):
         await i.response.defer(ephemeral=True)
         emoji = emoji.strip()
         row = dict(emoji=emoji,title=tieude,description=noidung.replace("\\n","\n"),ends=ends,winners=soluong,color=color,banner=banner,footer=footer,status=0)
-        msg = await kenh.send(embed=self.embed(row), allowed_mentions=discord.AllowedMentions.none())
+        msg = await kenh.send(content="@everyone", embed=self.embed(row), allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
         try:
             await msg.add_reaction(discord.PartialEmoji.from_str(emoji))
             self.db("INSERT INTO giveaways (message,guild,channel,ends,winners,title,description,color,banner,footer,emoji) VALUES (?,?,?,?,?,?,?,?,?,?,?)",(msg.id,i.guild_id,kenh.id,ends,soluong,tieude,row["description"],color,banner,footer,emoji),True)
@@ -219,7 +219,7 @@ class Giveaway(commands.Cog):
             e.set_image(url=s["banner"])
         if s.get("footer"):
             e.set_footer(text=s["footer"])
-        await dest.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+        await dest.send(content=row["result"] if row["result"].startswith("<@") else None, embed=e, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         self.db("UPDATE giveaways SET status=2 WHERE message=?",(row["message"],),True)
 
     @app_commands.command(description="Hủy minigame đang chạy")
