@@ -1,6 +1,4 @@
 import asyncio
-import html
-import io
 import sqlite3
 from pathlib import Path
 from contextlib import closing
@@ -80,11 +78,11 @@ class Ticket(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def setticket(self, i: discord.Interaction, kenh: discord.TextChannel, danh_muc: discord.CategoryChannel, role: discord.Role, log: discord.TextChannel):
-        if role.is_default() or kenh.id == log.id or log.permissions_for(i.guild.default_role).view_channel:
-            return await i.response.send_message("Chọn role hỗ trợ riêng và kênh log riêng tư.", ephemeral=True)
+    async def setticket(self, i: discord.Interaction, kenh: discord.TextChannel, danh_muc: discord.CategoryChannel, role: discord.Role):
+        if role.is_default():
+            return await i.response.send_message("Chọn role hỗ trợ riêng.", ephemeral=True)
         await i.response.defer(ephemeral=True)
-        self.query("INSERT OR REPLACE INTO config VALUES (?,?,?,?)", (i.guild_id, role.id, danh_muc.id, log.id), True)
+        self.query("INSERT OR REPLACE INTO config VALUES (?,?,?,?)", (i.guild_id, role.id, danh_muc.id, None), True)
         embed = discord.Embed(title="TRUNG TÂM HỖ TRỢ BOOM VIỆT", description="Bạn đang gặp vấn đề trong quá trình trải nghiệm game? Chọn danh mục bên dưới để tạo phiếu hỗ trợ riêng tư.", color=0x5865F2)
         embed.set_footer(text="BOOM VIỆT • Hỗ trợ người chơi")
         await kenh.send(embed=embed, view=self.panel)
@@ -132,18 +130,7 @@ class Ticket(commands.Cog):
             t = self.ticket(i)
             if not t or not (self.staff(i) or i.user.id == t[1]):
                 return await i.followup.send("Bạn không có quyền đóng ticket.", ephemeral=True)
-            cfg = self.config(i.guild_id)
-            log = i.guild.get_channel(cfg[2]) if cfg else None
-            if not log or log.permissions_for(i.guild.default_role).view_channel:
-                return await i.followup.send("Kênh log riêng tư chưa hợp lệ; ticket chưa đóng.", ephemeral=True)
-            parts = ['<!doctype html><meta charset="utf-8"><title>Ticket</title>']
-            async for m in i.channel.history(limit=None, oldest_first=True):
-                body = html.escape(m.content)
-                attachments = " ".join(html.escape(a.url) for a in m.attachments)
-                parts.append(f"<p><b>{html.escape(str(m.author))}</b> {m.created_at.isoformat()}<br>{body}<br>{attachments}</p>")
-            data = "\n".join(parts).encode()
-            await log.send(f"Ticket #{t[0]} • Người tạo: {t[1]} • Đóng bởi: {i.user.id}", file=discord.File(io.BytesIO(data), filename=f"ticket-{t[0]}.html"))
-            await i.followup.send("Đã lưu lịch sử. Đang đóng ticket.", ephemeral=True)
+            await i.followup.send("Đang đóng ticket.", ephemeral=True)
             await i.channel.delete(reason="Ticket closed")
             self.query("UPDATE tickets SET closed=1 WHERE id=?", (t[0],), True)
 
