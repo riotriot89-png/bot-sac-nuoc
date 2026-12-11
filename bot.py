@@ -211,11 +211,22 @@ def gender_db():
     db = sqlite3.connect(DATABASE)
     db.execute("CREATE TABLE IF NOT EXISTS gender_config (guild INTEGER PRIMARY KEY, male INTEGER, female INTEGER, review INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS gender_requests (guild INTEGER, member INTEGER, message INTEGER, PRIMARY KEY(guild,member))")
+    db.execute("CREATE TABLE IF NOT EXISTS gender_dm (guild INTEGER PRIMARY KEY, male TEXT, approved TEXT, rejected TEXT)")
     return db
 
 def gender_config(guild):
     with closing(gender_db()) as db:
         return db.execute("SELECT male,female,review FROM gender_config WHERE guild=?", (guild,)).fetchone()
+
+async def send_gender_dm(member, kind):
+    defaults = ("Boom Việt: Bạn đã nhận role Nam.", "Boom Việt: Yêu cầu role Nữ đã được chấp nhận.", "Boom Việt: Yêu cầu role Nữ chưa được chấp nhận.")
+    with closing(gender_db()) as db:
+        row = db.execute("SELECT male,approved,rejected FROM gender_dm WHERE guild=?", (member.guild.id,)).fetchone()
+    message = (row[kind] if row else None) or defaults[kind]
+    try:
+        await member.send(message, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
 
 def safe_gender_role(role):
     return role and role.is_assignable() and role.permissions.value == 0
@@ -252,10 +263,7 @@ class GenderReview(discord.ui.View):
             status = "Đã chấp nhận" if approve and member else "Đã từ chối hoặc thành viên đã rời máy chủ"
             await i.message.edit(content=f"{status} — BQT: {i.user.id}", view=None)
             if member:
-                try:
-                    await member.send(f"Boom Việt: {status} yêu cầu role Nữ.")
-                except discord.HTTPException:
-                    pass
+                await send_gender_dm(member, 1 if approve else 2)
             await i.followup.send(status, ephemeral=True)
 
     @discord.ui.button(label="Chấp nhận", style=discord.ButtonStyle.success, custom_id="bv_gender_approve")
@@ -286,10 +294,13 @@ class GenderPanel(discord.ui.View):
                 if db.execute("SELECT 1 FROM gender_requests WHERE guild=? AND member=?", (i.guild_id,i.user.id)).fetchone():
                     return await i.followup.send("Bạn đang có yêu cầu chờ duyệt.", ephemeral=True)
                 if not female_choice:
+                    if male in member.roles:
+                        return await i.followup.send("Bạn đã có role Nam.",ephemeral=True)
                     try:
                         await member.add_roles(male,reason="Self-selected male role")
                     except discord.HTTPException:
                         return await i.followup.send("Bot không thể cấp role.",ephemeral=True)
+                    await send_gender_dm(member, 0)
                     return await i.followup.send("Đã cấp role Nam.",ephemeral=True)
                 channel = i.guild.get_channel(cfg[2])
                 if not isinstance(channel,discord.TextChannel) or channel.permissions_for(i.guild.default_role).view_channel:
@@ -314,7 +325,9 @@ class GenderPanel(discord.ui.View):
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def setgioitinh(i:discord.Interaction,nam:discord.Role,nu:discord.Role,kenh:discord.TextChannel,duyet:discord.TextChannel):
+async def setgioitinh(i:discord.Interaction,nam:discord.Role,nu:discord.Role,kenh:discord.TextChannel,duyet:discord.TextChannel,banner:discord.Attachment=None,dm_nam:app_commands.Range[str,1,2000]=None,dm_chapnhan:app_commands.Range[str,1,2000]=None,dm_tuchoi:app_commands.Range[str,1,2000]=None):
+    if banner and (banner.content_type not in ("image/png","image/jpeg","image/gif","image/webp") or banner.size > 8*1024*1024):
+        return await i.response.send_message("Banner phải là PNG, JPG, GIF hoặc WEBP tối đa 8 MB.",ephemeral=True)
     if nam == nu or not all(map(safe_gender_role,(nam,nu))) or kenh == duyet or duyet.permissions_for(i.guild.default_role).view_channel:
         return await i.response.send_message("Chọn hai role khác nhau, không có quyền riêng, nằm dưới bot và kênh duyệt riêng tư.",ephemeral=True)
     with closing(sqlite3.connect(DATABASE)) as db:
@@ -329,8 +342,27 @@ async def setgioitinh(i:discord.Interaction,nam:discord.Role,nu:discord.Role,ken
                 return await i.followup.send("Hãy xử lý hết yêu cầu đang chờ trước khi đổi cấu hình.",ephemeral=True)
             db.execute("INSERT OR REPLACE INTO gender_config VALUES (?,?,?,?)",(i.guild_id,nam.id,nu.id,duyet.id))
             db.commit()
-        await kenh.send(embed=discord.Embed(title="ĐĂNG KÝ VAI TRÒ",description="Nam: cấp tự động.\nNữ: cần BQT xét duyệt.\nViệc chọn vai trò là tự nguyện.",color=0x3498db).set_footer(text="BOOM VIỆT • COMMUNITY"),view=GenderPanel())
+        embed = discord.Embed(title="ĐĂNG KÝ VAI TRÒ",description="Nam: cấp tự động.\nNữ: cần BQT xét duyệt.\nViệc chọn vai trò là tự nguyện.",color=0x3498db).set_footer(text="BOOM VIỆT • COMMUNITY")
+        if banner:
+            file = await banner.to_file()
+            embed.set_image(url=f"attachment://{file.filename}")
+            await kenh.send(embed=embed,view=GenderPanel(),file=file)
+        else:
+            await kenh.send(embed=embed,view=GenderPanel())
+        with closing(gender_db()) as db:
+            db.execute("INSERT INTO gender_dm VALUES (?,?,?,?) ON CONFLICT(guild) DO UPDATE SET male=COALESCE(excluded.male,male), approved=COALESCE(excluded.approved,approved), rejected=COALESCE(excluded.rejected,rejected)",(i.guild_id,dm_nam,dm_chapnhan,dm_tuchoi))
+            db.commit()
     await i.followup.send("Đã gửi bảng nhận vai trò.",ephemeral=True)
 
+
+@bot.tree.command(name="setgioitinhdm",description="Chỉnh tin nhắn riêng khi cấp hoặc duyệt role")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def setgioitinhdm(i:discord.Interaction,dm_nam:app_commands.Range[str,1,2000]=None,dm_chapnhan:app_commands.Range[str,1,2000]=None,dm_tuchoi:app_commands.Range[str,1,2000]=None):
+    with closing(gender_db()) as db:
+        db.execute("INSERT INTO gender_dm VALUES (?,?,?,?) ON CONFLICT(guild) DO UPDATE SET male=COALESCE(excluded.male,male), approved=COALESCE(excluded.approved,approved), rejected=COALESCE(excluded.rejected,rejected)",(i.guild_id,dm_nam,dm_chapnhan,dm_tuchoi))
+        db.commit()
+    await i.response.send_message("Đã lưu nội dung DM.",ephemeral=True)
 
 bot.run(os.environ["DISCORD_TOKEN"])
