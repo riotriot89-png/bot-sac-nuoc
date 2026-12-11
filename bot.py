@@ -39,6 +39,7 @@ class Bot(commands.Bot):
         await self.load_extension("cogs.giveaway")
         self.add_view(GenderPanel())
         self.add_view(GenderReview())
+        self.add_view(GenderClose())
         await self.tree.sync()
 
     async def on_ready(self):
@@ -213,6 +214,7 @@ def gender_db():
     db.execute("CREATE TABLE IF NOT EXISTS gender_requests (guild INTEGER, member INTEGER, message INTEGER, PRIMARY KEY(guild,member))")
     db.execute("CREATE TABLE IF NOT EXISTS gender_dm (guild INTEGER PRIMARY KEY, male TEXT, approved TEXT, rejected TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS gender_panel (guild INTEGER PRIMARY KEY, channel INTEGER, message INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS gender_rooms (guild INTEGER, member INTEGER, channel INTEGER, PRIMARY KEY(guild,member))")
     return db
 
 def gender_config(guild):
@@ -244,7 +246,8 @@ class GenderReview(discord.ui.View):
             with closing(gender_db()) as db:
                 row = db.execute("SELECT member FROM gender_requests WHERE guild=? AND message=?", (i.guild.id,i.message.id)).fetchone()
                 cfg = gender_config(i.guild.id)
-                if not row or not cfg or i.channel_id != cfg[2]:
+                room = db.execute("SELECT channel FROM gender_rooms WHERE guild=? AND member=?", (i.guild.id,row[0])).fetchone() if row else None
+                if not row or not cfg or i.channel_id != (room[0] if room else cfg[2]):
                     return await i.followup.send("Yêu cầu không còn hiệu lực.", ephemeral=True)
                 try:
                     member = await i.guild.fetch_member(row[0])
@@ -266,14 +269,42 @@ class GenderReview(discord.ui.View):
             if member:
                 await send_gender_dm(member, 1 if approve else 2)
             await i.followup.send(status, ephemeral=True)
+            if room:
+                await i.message.edit(view=GenderClose())
 
     @discord.ui.button(label="Chấp nhận", style=discord.ButtonStyle.success, custom_id="bv_gender_approve")
     async def approve(self,i:discord.Interaction,button:discord.ui.Button):
         await self.decide(i,True)
 
+    @discord.ui.button(label="Đóng ticket",style=discord.ButtonStyle.secondary,custom_id="bv_gender_review_close")
+    async def close(self,i:discord.Interaction,button:discord.ui.Button):
+        await GenderClose().close.callback(i)
+
     @discord.ui.button(label="Từ chối", style=discord.ButtonStyle.danger, custom_id="bv_gender_reject")
     async def reject(self,i:discord.Interaction,button:discord.ui.Button):
         await self.decide(i,False)
+
+class GenderClose(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Đóng ticket",style=discord.ButtonStyle.secondary,custom_id="bv_gender_close")
+    async def close(self,i:discord.Interaction,button:discord.ui.Button):
+        if not i.guild or not i.permissions.manage_roles:
+            return await i.response.send_message("Chỉ BQT được đóng ticket.",ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with gender_lock:
+            with closing(gender_db()) as db:
+                row = db.execute("SELECT member FROM gender_rooms WHERE guild=? AND channel=?",(i.guild_id,i.channel_id)).fetchone()
+                if not row:
+                    return await i.followup.send("Ticket không hợp lệ.",ephemeral=True)
+                try:
+                    await i.channel.delete(reason=f"Gender ticket closed by {i.user.id}")
+                except discord.HTTPException:
+                    return await i.followup.send("Không thể đóng ticket.",ephemeral=True)
+                db.execute("DELETE FROM gender_requests WHERE guild=? AND member=?",(i.guild_id,row[0]))
+                db.execute("DELETE FROM gender_rooms WHERE guild=? AND member=?",(i.guild_id,row[0]))
+                db.commit()
 
 class GenderPanel(discord.ui.View):
     def __init__(self):
@@ -292,6 +323,14 @@ class GenderPanel(discord.ui.View):
             if female in member.roles:
                 return await i.followup.send("Bạn đã có role Nữ. Liên hệ BQT nếu muốn đổi.", ephemeral=True)
             with closing(gender_db()) as db:
+                room = db.execute("SELECT channel FROM gender_rooms WHERE guild=? AND member=?",(i.guild_id,i.user.id)).fetchone()
+                if room:
+                    existing = i.guild.get_channel(room[0])
+                    if existing:
+                        return await i.followup.send(f"Bạn đã có ticket: {existing.mention}",ephemeral=True)
+                    db.execute("DELETE FROM gender_rooms WHERE guild=? AND member=?",(i.guild_id,i.user.id))
+                    db.execute("DELETE FROM gender_requests WHERE guild=? AND member=?",(i.guild_id,i.user.id))
+                    db.commit()
                 if db.execute("SELECT 1 FROM gender_requests WHERE guild=? AND member=?", (i.guild_id,i.user.id)).fetchone():
                     return await i.followup.send("Bạn đang có yêu cầu chờ duyệt.", ephemeral=True)
                 if not female_choice:
@@ -306,13 +345,33 @@ class GenderPanel(discord.ui.View):
                 channel = i.guild.get_channel(cfg[2])
                 if not isinstance(channel,discord.TextChannel) or channel.permissions_for(i.guild.default_role).view_channel:
                     return await i.followup.send("Kênh xét duyệt chưa được cấu hình riêng tư.",ephemeral=True)
+                overwrites = {
+                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    member: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True),
+                    i.guild.me: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,manage_channels=True)
+                }
+                for role in i.guild.roles:
+                    if role != i.guild.default_role and role.permissions.manage_roles and channel.permissions_for(role).view_channel:
+                        overwrites[role] = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True)
+                ticket = None
                 try:
-                    msg = await channel.send(embed=discord.Embed(title="Yêu cầu cấp role Nữ",description=f"Thành viên: {member.mention}\nID: {member.id}",color=0xe879b0),view=GenderReview(),allowed_mentions=discord.AllowedMentions.none())
+                    ticket = await i.guild.create_text_channel(name=f"role-nu-{member.id}",category=channel.category,overwrites=overwrites,reason="Female role registration")
+                    msg = await ticket.send(content=member.mention,embed=discord.Embed(title="Đăng ký role Nữ",description="Chào bạn! BQT sẽ trao đổi với bạn tại đây trước khi xét duyệt. Không cần gửi giấy tờ hoặc thông tin nhạy cảm.",color=0xe879b0),view=GenderReview(),allowed_mentions=discord.AllowedMentions(users=True,roles=False,everyone=False))
+                    db.execute("INSERT INTO gender_requests VALUES (?,?,?)",(i.guild_id,i.user.id,msg.id))
+                    db.execute("INSERT INTO gender_rooms VALUES (?,?,?)",(i.guild_id,i.user.id,ticket.id))
+                    db.commit()
                 except discord.HTTPException:
-                    return await i.followup.send("Không gửi được yêu cầu.",ephemeral=True)
-                db.execute("INSERT INTO gender_requests VALUES (?,?,?)",(i.guild_id,i.user.id,msg.id))
-                db.commit()
-            await i.followup.send("Đã gửi yêu cầu. Vui lòng chờ BQT xét duyệt.",ephemeral=True)
+                    if ticket:
+                        try:
+                            await ticket.delete()
+                        except discord.HTTPException:
+                            pass
+                    return await i.followup.send("Không tạo được ticket. Kiểm tra quyền Manage Channels của bot.",ephemeral=True)
+                try:
+                    await channel.send(f"Yêu cầu role Nữ mới: {ticket.mention}",allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
+            await i.followup.send(f"Đã mở ticket: {ticket.mention}",ephemeral=True)
 
     @discord.ui.button(label="Nam",style=discord.ButtonStyle.primary,custom_id="bv_gender_male")
     async def male(self,i:discord.Interaction,button:discord.ui.Button):
