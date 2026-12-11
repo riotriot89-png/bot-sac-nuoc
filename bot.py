@@ -37,6 +37,8 @@ class Bot(commands.Bot):
         await self.load_extension("cogs.boomviet")
         await self.load_extension("cogs.ticket")
         await self.load_extension("cogs.giveaway")
+        self.add_view(GenderPanel())
+        self.add_view(GenderReview())
         await self.tree.sync()
 
     async def on_ready(self):
@@ -199,6 +201,136 @@ async def setrole(interaction: discord.Interaction, role: discord.Role):
             pass
     finally:
         bot.role_jobs.discard(guild.id)
+
+
+
+# Gender roles: persistent buttons and private review queue.
+gender_lock = asyncio.Lock()
+
+def gender_db():
+    db = sqlite3.connect(DATABASE)
+    db.execute("CREATE TABLE IF NOT EXISTS gender_config (guild INTEGER PRIMARY KEY, male INTEGER, female INTEGER, review INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS gender_requests (guild INTEGER, member INTEGER, message INTEGER, PRIMARY KEY(guild,member))")
+    return db
+
+def gender_config(guild):
+    with closing(gender_db()) as db:
+        return db.execute("SELECT male,female,review FROM gender_config WHERE guild=?", (guild,)).fetchone()
+
+def safe_gender_role(role):
+    return role and role.is_assignable() and role.permissions.value == 0
+
+class GenderReview(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def decide(self, i, approve):
+        if not i.guild or not i.permissions.manage_roles:
+            return await i.response.send_message("Bạn không có quyền xét duyệt.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with gender_lock:
+            with closing(gender_db()) as db:
+                row = db.execute("SELECT member FROM gender_requests WHERE guild=? AND message=?", (i.guild.id,i.message.id)).fetchone()
+                cfg = gender_config(i.guild.id)
+                if not row or not cfg or i.channel_id != cfg[2]:
+                    return await i.followup.send("Yêu cầu không còn hiệu lực.", ephemeral=True)
+                try:
+                    member = await i.guild.fetch_member(row[0])
+                except discord.NotFound:
+                    member = None
+                if approve and member:
+                    male,female = [i.guild.get_role(x) for x in cfg[:2]]
+                    if not all(map(safe_gender_role,(male,female))):
+                        return await i.followup.send("Kiểm tra quyền và vị trí role Nam/Nữ.", ephemeral=True)
+                    try:
+                        await member.remove_roles(male, reason="Gender role approval")
+                        await member.add_roles(female, reason=f"Approved by {i.user.id}")
+                    except discord.HTTPException:
+                        return await i.followup.send("Không thể cấp role. Kiểm tra quyền bot.", ephemeral=True)
+                db.execute("DELETE FROM gender_requests WHERE guild=? AND member=?", (i.guild.id,row[0]))
+                db.commit()
+            status = "Đã chấp nhận" if approve and member else "Đã từ chối hoặc thành viên đã rời máy chủ"
+            await i.message.edit(content=f"{status} — BQT: {i.user.id}", view=None)
+            if member:
+                try:
+                    await member.send(f"Boom Việt: {status} yêu cầu role Nữ.")
+                except discord.HTTPException:
+                    pass
+            await i.followup.send(status, ephemeral=True)
+
+    @discord.ui.button(label="Chấp nhận", style=discord.ButtonStyle.success, custom_id="bv_gender_approve")
+    async def approve(self,i:discord.Interaction,button:discord.ui.Button):
+        await self.decide(i,True)
+
+    @discord.ui.button(label="Từ chối", style=discord.ButtonStyle.danger, custom_id="bv_gender_reject")
+    async def reject(self,i:discord.Interaction,button:discord.ui.Button):
+        await self.decide(i,False)
+
+class GenderPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def choose(self,i,female_choice):
+        await i.response.defer(ephemeral=True)
+        async with gender_lock:
+            cfg = gender_config(i.guild_id)
+            if not cfg:
+                return await i.followup.send("Chưa cấu hình vai trò.", ephemeral=True)
+            male,female = [i.guild.get_role(x) for x in cfg[:2]]
+            if not all(map(safe_gender_role,(male,female))):
+                return await i.followup.send("Role chưa hợp lệ, liên hệ BQT.", ephemeral=True)
+            member = await i.guild.fetch_member(i.user.id)
+            if female in member.roles:
+                return await i.followup.send("Bạn đã có role Nữ. Liên hệ BQT nếu muốn đổi.", ephemeral=True)
+            with closing(gender_db()) as db:
+                if db.execute("SELECT 1 FROM gender_requests WHERE guild=? AND member=?", (i.guild_id,i.user.id)).fetchone():
+                    return await i.followup.send("Bạn đang có yêu cầu chờ duyệt.", ephemeral=True)
+                if not female_choice:
+                    try:
+                        await member.add_roles(male,reason="Self-selected male role")
+                    except discord.HTTPException:
+                        return await i.followup.send("Bot không thể cấp role.",ephemeral=True)
+                    return await i.followup.send("Đã cấp role Nam.",ephemeral=True)
+                channel = i.guild.get_channel(cfg[2])
+                if not isinstance(channel,discord.TextChannel) or channel.permissions_for(i.guild.default_role).view_channel:
+                    return await i.followup.send("Kênh xét duyệt chưa được cấu hình riêng tư.",ephemeral=True)
+                try:
+                    msg = await channel.send(embed=discord.Embed(title="Yêu cầu cấp role Nữ",description=f"Thành viên: {member.mention}\nID: {member.id}",color=0xe879b0),view=GenderReview(),allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    return await i.followup.send("Không gửi được yêu cầu.",ephemeral=True)
+                db.execute("INSERT INTO gender_requests VALUES (?,?,?)",(i.guild_id,i.user.id,msg.id))
+                db.commit()
+            await i.followup.send("Đã gửi yêu cầu. Vui lòng chờ BQT xét duyệt.",ephemeral=True)
+
+    @discord.ui.button(label="Nam",style=discord.ButtonStyle.primary,custom_id="bv_gender_male")
+    async def male(self,i:discord.Interaction,button:discord.ui.Button):
+        await self.choose(i,False)
+
+    @discord.ui.button(label="Đăng ký role Nữ",style=discord.ButtonStyle.secondary,custom_id="bv_gender_female")
+    async def female(self,i:discord.Interaction,button:discord.ui.Button):
+        await self.choose(i,True)
+
+@bot.tree.command(name="setgioitinh",description="Thiết lập bảng nhận role Nam/Nữ")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def setgioitinh(i:discord.Interaction,nam:discord.Role,nu:discord.Role,kenh:discord.TextChannel,duyet:discord.TextChannel):
+    if nam == nu or not all(map(safe_gender_role,(nam,nu))) or kenh == duyet or duyet.permissions_for(i.guild.default_role).view_channel:
+        return await i.response.send_message("Chọn hai role khác nhau, không có quyền riêng, nằm dưới bot và kênh duyệt riêng tư.",ephemeral=True)
+    with closing(sqlite3.connect(DATABASE)) as db:
+        member_role = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?",(i.guild_id,)).fetchone()
+    if member_role and member_role[0] in (nam.id,nu.id):
+        return await i.response.send_message("Không dùng role Member làm role giới tính.",ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    async with gender_lock:
+        with closing(gender_db()) as db:
+            old = gender_config(i.guild_id)
+            if old and old != (nam.id,nu.id,duyet.id) and db.execute("SELECT 1 FROM gender_requests WHERE guild=?",(i.guild_id,)).fetchone():
+                return await i.followup.send("Hãy xử lý hết yêu cầu đang chờ trước khi đổi cấu hình.",ephemeral=True)
+            db.execute("INSERT OR REPLACE INTO gender_config VALUES (?,?,?,?)",(i.guild_id,nam.id,nu.id,duyet.id))
+            db.commit()
+        await kenh.send(embed=discord.Embed(title="ĐĂNG KÝ VAI TRÒ",description="Nam: cấp tự động.\nNữ: cần BQT xét duyệt.\nViệc chọn vai trò là tự nguyện.",color=0x3498db).set_footer(text="BOOM VIỆT • COMMUNITY"),view=GenderPanel())
+    await i.followup.send("Đã gửi bảng nhận vai trò.",ephemeral=True)
 
 
 bot.run(os.environ["DISCORD_TOKEN"])
