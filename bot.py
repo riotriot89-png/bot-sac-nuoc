@@ -212,6 +212,7 @@ def gender_db():
     db.execute("CREATE TABLE IF NOT EXISTS gender_config (guild INTEGER PRIMARY KEY, male INTEGER, female INTEGER, review INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS gender_requests (guild INTEGER, member INTEGER, message INTEGER, PRIMARY KEY(guild,member))")
     db.execute("CREATE TABLE IF NOT EXISTS gender_dm (guild INTEGER PRIMARY KEY, male TEXT, approved TEXT, rejected TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS gender_panel (guild INTEGER PRIMARY KEY, channel INTEGER, message INTEGER)")
     return db
 
 def gender_config(guild):
@@ -325,34 +326,74 @@ class GenderPanel(discord.ui.View):
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def setgioitinh(i:discord.Interaction,nam:discord.Role,nu:discord.Role,kenh:discord.TextChannel,duyet:discord.TextChannel,banner:discord.Attachment=None,dm_nam:app_commands.Range[str,1,2000]=None,dm_chapnhan:app_commands.Range[str,1,2000]=None,dm_tuchoi:app_commands.Range[str,1,2000]=None):
+async def setgioitinh(i:discord.Interaction,nam:discord.Role=None,nu:discord.Role=None,kenh:discord.TextChannel=None,duyet:discord.TextChannel=None,banner:discord.Attachment=None,dm_nam:app_commands.Range[str,1,2000]=None,dm_chapnhan:app_commands.Range[str,1,2000]=None,dm_tuchoi:app_commands.Range[str,1,2000]=None):
     if banner and (banner.content_type not in ("image/png","image/jpeg","image/gif","image/webp") or banner.size > 8*1024*1024):
         return await i.response.send_message("Banner phải là PNG, JPG, GIF hoặc WEBP tối đa 8 MB.",ephemeral=True)
-    if nam == nu or not all(map(safe_gender_role,(nam,nu))) or kenh == duyet or duyet.permissions_for(i.guild.default_role).view_channel:
-        return await i.response.send_message("Chọn hai role khác nhau, không có quyền riêng, nằm dưới bot và kênh duyệt riêng tư.",ephemeral=True)
-    with closing(sqlite3.connect(DATABASE)) as db:
-        member_role = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?",(i.guild_id,)).fetchone()
-    if member_role and member_role[0] in (nam.id,nu.id):
-        return await i.response.send_message("Không dùng role Member làm role giới tính.",ephemeral=True)
     await i.response.defer(ephemeral=True)
     async with gender_lock:
         with closing(gender_db()) as db:
             old = gender_config(i.guild_id)
+            panel = db.execute("SELECT channel,message FROM gender_panel WHERE guild=?", (i.guild_id,)).fetchone()
+            if old:
+                nam = nam or i.guild.get_role(old[0])
+                nu = nu or i.guild.get_role(old[1])
+                duyet = duyet or i.guild.get_channel(old[2])
+            if panel:
+                kenh = kenh or i.guild.get_channel(panel[0])
+            if not all((nam,nu,kenh,duyet)):
+                return await i.followup.send("Lần đầu thiết lập cần chọn Nam, Nữ, kênh nhận và kênh duyệt. Nếu đã có bảng từ phiên bản cũ, chọn lại kênh nhận một lần.",ephemeral=True)
+            if nam == nu or not all(map(safe_gender_role,(nam,nu))) or kenh == duyet or duyet.permissions_for(i.guild.default_role).view_channel:
+                return await i.followup.send("Kiểm tra role và quyền riêng tư kênh duyệt.",ephemeral=True)
+            member_role = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?",(i.guild_id,)).fetchone()
+            if member_role and member_role[0] in (nam.id,nu.id):
+                return await i.followup.send("Không dùng role Member làm role giới tính.",ephemeral=True)
             if old and old != (nam.id,nu.id,duyet.id) and db.execute("SELECT 1 FROM gender_requests WHERE guild=?",(i.guild_id,)).fetchone():
                 return await i.followup.send("Hãy xử lý hết yêu cầu đang chờ trước khi đổi cấu hình.",ephemeral=True)
-            db.execute("INSERT OR REPLACE INTO gender_config VALUES (?,?,?,?)",(i.guild_id,nam.id,nu.id,duyet.id))
-            db.commit()
-        embed = discord.Embed(title="ĐĂNG KÝ VAI TRÒ",description="Nam: cấp tự động.\nNữ: cần BQT xét duyệt.\nViệc chọn vai trò là tự nguyện.",color=0x3498db).set_footer(text="BOOM VIỆT • COMMUNITY")
-        if banner:
-            file = await banner.to_file()
-            embed.set_image(url=f"attachment://{file.filename}")
-            await kenh.send(embed=embed,view=GenderPanel(),file=file)
-        else:
-            await kenh.send(embed=embed,view=GenderPanel())
+        previous = None
+        try:
+            if panel:
+                channel = i.guild.get_channel(panel[0])
+                if channel:
+                    try:
+                        previous = await channel.fetch_message(panel[1])
+                    except discord.NotFound:
+                        pass
+            elif old:
+                # Adopt an existing panel created by the earlier version.
+                async for msg in kenh.history(limit=100):
+                    if msg.author.id == bot.user.id and any(getattr(c,"custom_id",None) == "bv_gender_male" for row in msg.components for c in row.children):
+                        previous = msg
+                        break
+            if panel and previous is None and not banner:
+                return await i.followup.send("Bảng cũ không còn truy cập được. Hãy gửi banner mới để tạo lại bảng.",ephemeral=True)
+            embed = previous.embeds[0].copy() if previous and previous.embeds else discord.Embed(title="ĐĂNG KÝ VAI TRÒ",description="Nam: cấp tự động.\nNữ: cần BQT xét duyệt.\nViệc chọn vai trò là tự nguyện.",color=0x3498db).set_footer(text="BOOM VIỆT • COMMUNITY")
+            if previous and previous.channel.id == kenh.id:
+                kwargs = dict(embed=embed,view=GenderPanel())
+                if banner:
+                    file = await banner.to_file()
+                    embed.set_image(url=f"attachment://{file.filename}")
+                    kwargs["attachments"] = [file]
+                msg = await previous.edit(**kwargs)
+            else:
+                file = await banner.to_file() if banner else (await previous.attachments[0].to_file() if previous and previous.attachments else None)
+                if file:
+                    embed.set_image(url=f"attachment://{file.filename}")
+                    msg = await kenh.send(embed=embed,view=GenderPanel(),file=file)
+                else:
+                    msg = await kenh.send(embed=embed,view=GenderPanel())
+                if previous:
+                    try:
+                        await previous.edit(view=None)
+                    except discord.HTTPException:
+                        await i.followup.send("Không tắt được nút trên bảng cũ; hãy xóa bảng cũ thủ công.",ephemeral=True)
+        except discord.HTTPException:
+            return await i.followup.send("Không cập nhật được bảng. Kiểm tra quyền bot và banner.",ephemeral=True)
         with closing(gender_db()) as db:
+            db.execute("INSERT OR REPLACE INTO gender_config VALUES (?,?,?,?)",(i.guild_id,nam.id,nu.id,duyet.id))
+            db.execute("INSERT OR REPLACE INTO gender_panel VALUES (?,?,?)",(i.guild_id,kenh.id,msg.id))
             db.execute("INSERT INTO gender_dm VALUES (?,?,?,?) ON CONFLICT(guild) DO UPDATE SET male=COALESCE(excluded.male,male), approved=COALESCE(excluded.approved,approved), rejected=COALESCE(excluded.rejected,rejected)",(i.guild_id,dm_nam,dm_chapnhan,dm_tuchoi))
             db.commit()
-    await i.followup.send("Đã gửi bảng nhận vai trò.",ephemeral=True)
+    await i.followup.send("Đã cập nhật bảng nhận vai trò. Các trường bỏ trống được giữ nguyên.",ephemeral=True)
 
 
 @bot.tree.command(name="setgioitinhdm",description="Chỉnh tin nhắn riêng khi cấp hoặc duyệt role")
