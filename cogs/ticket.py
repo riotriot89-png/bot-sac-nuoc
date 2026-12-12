@@ -1,4 +1,7 @@
 import asyncio
+import io
+import time
+import logging
 import json
 import re
 import sqlite3
@@ -7,7 +10,7 @@ from contextlib import closing
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 DB = Path.home() / "boom_tickets.sqlite3"
 OPTIONS = ["Báo lỗi game", "Hỗ trợ tài khoản", "Hỗ trợ nạp thẻ", "Báo cáo người chơi", "Góp ý và vấn đề khác"]
@@ -70,6 +73,24 @@ class Controls(discord.ui.View):
         await self.cog.close_ticket(interaction)
 
 
+class LogControls(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Giữ log", style=discord.ButtonStyle.success, custom_id="boom:log:keep")
+    async def keep(self, i, button):
+        await self.cog.log_action(i, "keep")
+
+    @discord.ui.button(label="Bỏ giữ log", style=discord.ButtonStyle.secondary, custom_id="boom:log:release")
+    async def release(self, i, button):
+        await self.cog.log_action(i, "release")
+
+    @discord.ui.button(label="Xóa log", style=discord.ButtonStyle.danger, custom_id="boom:log:delete")
+    async def delete(self, i, button):
+        await self.cog.log_action(i, "delete")
+
+
 class Ticket(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -81,17 +102,23 @@ class Ticket(commands.Cog):
             CREATE TABLE IF NOT EXISTS config (guild INTEGER PRIMARY KEY, role INTEGER, category INTEGER, log INTEGER);
             CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, owner INTEGER, channel INTEGER UNIQUE, kind TEXT, staff INTEGER, closed INTEGER DEFAULT 0);
             """)
+            db.execute("CREATE TABLE IF NOT EXISTS ticket_logs (ticket INTEGER PRIMARY KEY, guild INTEGER NOT NULL, channel INTEGER NOT NULL, message INTEGER NOT NULL UNIQUE, expires INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0, transcript TEXT NOT NULL)")
             db.commit()
+        self.log_controls = LogControls(self)
         self.panel = Panel(self)
         self.controls = Controls(self)
 
     async def cog_load(self):
         self.bot.add_view(self.panel)
         self.bot.add_view(self.controls)
+        self.bot.add_view(self.log_controls)
+        self.log_cleanup.start()
 
     def cog_unload(self):
         self.panel.stop()
         self.controls.stop()
+        self.log_controls.stop()
+        self.log_cleanup.cancel()
 
     def query(self, sql, args=(), write=False):
         with closing(sqlite3.connect(DB)) as db:
@@ -119,7 +146,7 @@ class Ticket(commands.Cog):
         if role.is_default():
             return await i.response.send_message("Chọn role hỗ trợ riêng.", ephemeral=True)
         await i.response.defer(ephemeral=True)
-        self.query("INSERT OR REPLACE INTO config VALUES (?,?,?,?)", (i.guild_id, role.id, danh_muc.id, None), True)
+        self.query("INSERT INTO config VALUES (?,?,?,NULL) ON CONFLICT(guild) DO UPDATE SET role=excluded.role, category=excluded.category", (i.guild_id, role.id, danh_muc.id), True)
         s = self.style(i.guild_id)
         msg = await kenh.send(embed=self.make_embed(s), view=Panel(self, s["options"]))
         self.query("INSERT OR REPLACE INTO ticket_panel VALUES (?,?,?)", (i.guild_id, kenh.id, msg.id), True)
@@ -190,13 +217,13 @@ class Ticket(commands.Cog):
             ch = await i.guild.create_text_channel(f"ticket-{i.user.id}", category=category, overwrites=perms)
             try:
                 num = self.query("INSERT INTO tickets (guild,owner,channel,kind) VALUES (?,?,?,?)", (i.guild_id,i.user.id,ch.id,kind), True)
-                await ch.edit(name=f"ticket-{num:04d}")
-                await ch.send(f"{i.user.mention} {role.mention}", embed=discord.Embed(title=f"PHIẾU HỖ TRỢ #{num:04d}", description=f"Danh mục: **{kind}**\n{self.style(i.guild_id)['welcome']}\nKhông gửi mật khẩu hoặc OTP.", color=self.style(i.guild_id)["color"]), view=self.controls, allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
+                await ch.edit(name=f"ticket-bv-{num:06d}")
+                await ch.send(f"{i.user.mention} {role.mention}", embed=discord.Embed(title=f"PHIẾU HỖ TRỢ BV-{num:06d}", description=f"Danh mục: **{kind}**\n{self.style(i.guild_id)['welcome']}\nKhông gửi mật khẩu hoặc OTP.", color=self.style(i.guild_id)["color"]), view=self.controls, allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
             except Exception:
                 await ch.delete()
                 self.query("UPDATE tickets SET closed=1 WHERE channel=?", (ch.id,), True)
                 raise
-            await i.followup.send(f"Đã tạo ticket: {ch.mention}", ephemeral=True)
+            await i.followup.send(f"Đã tạo ticket BV-{num:06d}: {ch.mention}", ephemeral=True)
 
     async def claim(self, i):
         async with self.lock:
@@ -214,9 +241,130 @@ class Ticket(commands.Cog):
             t = self.ticket(i)
             if not t or not (self.staff(i) or i.user.id == t[1]):
                 return await i.followup.send("Bạn không có quyền đóng ticket.", ephemeral=True)
-            await i.followup.send("Đang đóng ticket.", ephemeral=True)
-            await i.channel.delete(reason="Ticket closed")
-            self.query("UPDATE tickets SET closed=1 WHERE id=?", (t[0],), True)
+            cfg = self.config(i.guild_id)
+            if not cfg or not cfg[2]:
+                return await i.followup.send("Admin cần thiết lập /setticketlog trước khi đóng ticket.", ephemeral=True)
+            try:
+                log_ch = i.guild.get_channel(cfg[2]) or await i.guild.fetch_channel(cfg[2])
+                if not self.private_log(log_ch):
+                    return await i.followup.send("Kênh log phải riêng tư, chỉ admin được xem.", ephemeral=True)
+                existing = self.query("SELECT message FROM ticket_logs WHERE ticket=?", (t[0],))
+                if not existing:
+                    lines = []
+                    async for m in i.channel.history(limit=None, oldest_first=True):
+                        lines.append(f"[{m.created_at.isoformat()}] {m.author} ({m.author.id}): {m.content}")
+                        lines.extend(f"Attachment: {a.filename} {a.url}" for a in m.attachments)
+                    transcript = "\n".join(lines)
+                    expires = int(time.time()) + 259200
+                    e = discord.Embed(title=f"Ticket BV-{t[0]:06d}", description=f"Người mở: <@{t[1]}>\nNgười đóng: <@{i.user.id}>\nTiếp nhận: {t[2] or 'Chưa có'}", color=0x5865F2)
+                    e.set_footer(text="Tự động xóa sau 3 ngày")
+                    e.add_field(name="Hết hạn", value=f"<t:{expires}:F>")
+                    msg = await log_ch.send(embed=e, file=discord.File(io.BytesIO(transcript.encode("utf-8")), filename=f"BV-{t[0]:06d}.txt"), view=self.log_controls, allowed_mentions=discord.AllowedMentions.none())
+                    try:
+                        self.query("INSERT INTO ticket_logs VALUES (?,?,?,?,?,0,?)", (t[0], i.guild_id, log_ch.id, msg.id, expires, transcript), True)
+                    except Exception:
+                        await msg.delete()
+                        raise
+                await i.channel.delete(reason="Ticket closed")
+                self.query("UPDATE tickets SET closed=1 WHERE id=?", (t[0],), True)
+            except Exception:
+                logging.exception("Ticket close failed")
+                return await i.followup.send("Không thể lưu log hoặc đóng ticket. Kiểm tra quyền bot rồi thử lại.", ephemeral=True)
+            await i.followup.send("Đã đóng và lưu log ticket.", ephemeral=True)
+
+    def private_log(self, ch):
+        return isinstance(ch, discord.TextChannel) and not ch.permissions_for(ch.guild.default_role).view_channel and all(not ch.permissions_for(m).view_channel or m.guild_permissions.administrator or m.id == self.bot.user.id for m in ch.guild.members)
+
+    def rows(self, sql, args=()):
+        with closing(sqlite3.connect(DB)) as db:
+            return db.execute(sql, args).fetchall()
+
+    @app_commands.command(description="Chọn kênh log ticket riêng tư dành cho admin")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def setticketlog(self, i: discord.Interaction, kenh: discord.TextChannel):
+        if not self.config(i.guild_id):
+            return await i.response.send_message("Chưa thiết lập ticket.", ephemeral=True)
+        if not self.private_log(kenh):
+            return await i.response.send_message("Kênh phải riêng tư, chỉ admin được xem.", ephemeral=True)
+        self.query("UPDATE config SET log=? WHERE guild=?", (kenh.id, i.guild_id), True)
+        await i.response.send_message(f"Đã chọn {kenh.mention} làm kênh log.", ephemeral=True)
+
+    async def purge_log(self, row):
+        ticket, guild, channel, message = row[:4]
+        try:
+            ch = self.bot.get_channel(channel) or await self.bot.fetch_channel(channel)
+            await ch.get_partial_message(message).delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            return False
+        with closing(sqlite3.connect(DB)) as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("DELETE FROM ticket_logs WHERE ticket=?", (ticket,))
+            db.execute("DELETE FROM tickets WHERE id=? AND closed=1", (ticket,))
+            db.commit()
+        return True
+
+    async def log_action(self, i, action):
+        if not i.guild_id or not i.permissions.administrator:
+            return await i.response.send_message("Chỉ admin được quản lý log.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with self.lock:
+            row = self.query("SELECT ticket,guild,channel,message,expires,kept FROM ticket_logs WHERE guild=? AND message=?", (i.guild_id, i.message.id))
+            if not row:
+                return await i.followup.send("Log không còn tồn tại.", ephemeral=True)
+            if action == "delete":
+                ok = await self.purge_log(row)
+                return await i.followup.send("Đã xóa log." if ok else "Không thể xóa log trên Discord.", ephemeral=True)
+            kept = int(action == "keep")
+            expires = int(time.time()) + 259200
+            self.query("UPDATE ticket_logs SET kept=?,expires=? WHERE ticket=?", (kept,expires,row[0]), True)
+            e = i.message.embeds[0]
+            e.set_footer(text="Đang giữ log" if kept else "Tự động xóa sau 3 ngày")
+            e.set_field_at(0, name="Hết hạn", value="Không giới hạn" if kept else f"<t:{expires}:F>")
+            try:
+                await i.message.edit(embed=e, view=self.log_controls)
+            except discord.HTTPException:
+                return await i.followup.send("Đã lưu trạng thái nhưng chưa cập nhật được embed.", ephemeral=True)
+            await i.followup.send("Đã giữ log." if kept else "Log sẽ hết hạn sau 3 ngày.", ephemeral=True)
+
+    @app_commands.command(description="Xóa toàn bộ log đang giữ; nhập XOA để xác nhận")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ticketlogclear(self, i: discord.Interaction, xac_nhan: str):
+        if xac_nhan != "XOA":
+            return await i.response.send_message("Nhập XOA để xác nhận xóa toàn bộ log đang giữ.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with self.lock:
+            rows = self.rows("SELECT ticket,guild,channel,message FROM ticket_logs WHERE guild=? AND kept=1", (i.guild_id,))
+            count = 0
+            for row in rows:
+                count += int(await self.purge_log(row))
+        await i.followup.send(f"Đã xóa {count}/{len(rows)} log đang giữ.", ephemeral=True)
+
+    @tasks.loop(minutes=1)
+    async def log_cleanup(self):
+        async with self.lock:
+            for row in self.rows("SELECT ticket,guild,channel,message FROM ticket_logs WHERE kept=0 AND expires<=?", (int(time.time()),)):
+                try:
+                    await self.purge_log(row)
+                except Exception:
+                    logging.exception("Ticket log cleanup failed")
+
+    @log_cleanup.before_loop
+    async def before_log_cleanup(self):
+        await self.bot.wait_until_ready()
+        for guild, channel, message in self.rows("SELECT guild,channel,message FROM ticket_panel"):
+            try:
+                ch = self.bot.get_channel(channel) or await self.bot.fetch_channel(channel)
+                msg = await ch.fetch_message(message)
+                style = self.style(guild)
+                await msg.edit(embed=self.make_embed(style), view=Panel(self, style["options"]))
+            except Exception:
+                logging.exception("Ticket panel refresh failed")
 
     @app_commands.command(description="Đóng ticket hiện tại")
     @app_commands.guild_only()
