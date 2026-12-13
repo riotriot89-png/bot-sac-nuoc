@@ -46,6 +46,35 @@ class Bot(commands.Bot):
     async def on_ready(self):
         print(f"Bot online: {self.user}", flush=True)
 
+        # Retired level system: remove only roles proven created by its audit entry.
+        if getattr(self, "_level_cleanup_started", False):
+            return
+        self._level_cleanup_started = True
+        for guild in self.guilds:
+            if not guild.me or not guild.me.guild_permissions.view_audit_log or not guild.me.guild_permissions.manage_roles:
+                print(f"Level cleanup skipped {guild.id}: missing permissions", flush=True)
+                continue
+            try:
+                async for entry in guild.audit_logs(limit=None, action=discord.AuditLogAction.role_create, user=self.user):
+                    if entry.reason != "BoomViet level ranks":
+                        continue
+                    role = guild.get_role(entry.target.id)
+                    if role is None or not role.is_assignable() or role.permissions.value:
+                        continue
+                    with closing(sqlite3.connect(DATABASE)) as db:
+                        member = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?", (guild.id,)).fetchone()
+                    gender = gender_config(guild.id)
+                    if role.id in ((member or ()) + (gender[:2] if gender else ())):
+                        continue
+                    try:
+                        await role.delete(reason="Remove retired BoomViet level rank")
+                        print(f"Level cleanup deleted {guild.id}: {role.name}", flush=True)
+                    except discord.HTTPException as exc:
+                        print(f"Level cleanup failed {role.id}: {exc}", flush=True)
+            except discord.HTTPException as exc:
+                print(f"Level cleanup audit failed {guild.id}: {exc}", flush=True)
+
+
     async def on_member_join(self, member):
         if member.bot:
             return
