@@ -189,6 +189,33 @@ class Levels(commands.Cog):
         self.save(interaction.guild_id,c)
         await interaction.response.send_message("Đã lưu mốc role. Áp dụng khi thành viên lên cấp tiếp theo hoặc được chỉnh EXP.",ephemeral=True)
 
+    @setup_group.command(name="autoroles",description="Tự tạo và thiết lập 10 role cấp bậc BoomViet")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def autoroles(self, interaction:discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        me=guild.me
+        if not me or not me.guild_permissions.manage_roles:
+            return await interaction.followup.send("Bot cần quyền Manage Roles.",ephemeral=True)
+        c=self.config(guild.id)
+        mapping=c.setdefault("roles",{})
+        presets=[(1,"Tân Binh Làng Boom",0x95a5a6),(5,"Cư Dân Làng Boom",0x2ecc71),(10,"Chiến Binh Bóng Nước",0x3498db),(20,"Cao Thủ Làng Boom",0x1abc9c),(30,"Bậc Thầy Bóng Nước",0x9b59b6),(40,"Siêu Chiến Binh",0xe67e22),(50,"Chiến Binh Truyền Thuyết",0xe74c3c),(70,"Huyền Thoại Làng Boom",0xe84393),(90,"Thần Thoại BoomViet",0xf1c40f),(100,"Huyền Thoại Bất Tử",0xff4545)]
+        results=[]
+        for level,name,color in presets:
+            key=str(level)
+            role=guild.get_role(mapping.get(key,0))
+            if role and not role.managed and role<me.top_role and not role.permissions.value:
+                results.append(f"Lv {level}: giữ nguyên {role.name}")
+                continue
+            try:
+                role=await guild.create_role(name=name,colour=discord.Colour(color),permissions=discord.Permissions.none(),reason="BoomViet level ranks")
+                mapping[key]=role.id
+                self.save(guild.id,c)
+                results.append(f"Lv {level}: {role.name}")
+            except discord.HTTPException:
+                results.append(f"Lv {level}: tạo thất bại")
+        await interaction.followup.send("\\n".join(results).replace("\\n","\n"),ephemeral=True)
+
     @setup_group.command(name="exclude",description="Bật hoặc bỏ loại trừ kênh khỏi tính EXP")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def exclude(self, interaction:discord.Interaction, channel:discord.TextChannel, excluded:bool=True):
