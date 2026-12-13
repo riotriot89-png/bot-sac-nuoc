@@ -46,34 +46,38 @@ class Bot(commands.Bot):
     async def on_ready(self):
         print(f"Bot online: {self.user}", flush=True)
 
-        # Retired level system: remove only roles proven created by its audit entry.
         if getattr(self, "_level_cleanup_started", False):
             return
         self._level_cleanup_started = True
+        import json
+        path = Path.home() / "boomviet_levels.sqlite3"
+        if not path.exists():
+            print("Level cleanup: database missing", flush=True)
+            return
+        presets = {1:("Tân Binh Làng Boom",0x95a5a6),5:("Cư Dân Làng Boom",0x2ecc71),10:("Chiến Binh Bóng Nước",0x3498db),20:("Cao Thủ Làng Boom",0x1abc9c),30:("Bậc Thầy Bóng Nước",0x9b59b6),40:("Siêu Chiến Binh",0xe67e22),50:("Chiến Binh Truyền Thuyết",0xe74c3c),70:("Huyền Thoại Làng Boom",0xe84393),90:("Thần Thoại BoomViet",0xf1c40f),100:("Huyền Thoại Bất Tử",0xff4545)}
         for guild in self.guilds:
-            if not guild.me or not guild.me.guild_permissions.view_audit_log or not guild.me.guild_permissions.manage_roles:
-                print(f"Level cleanup skipped {guild.id}: missing permissions", flush=True)
-                continue
             try:
-                async for entry in guild.audit_logs(limit=None, action=discord.AuditLogAction.role_create, user=self.user):
-                    if entry.reason != "BoomViet level ranks":
-                        continue
-                    role = guild.get_role(entry.target.id)
-                    if role is None or not role.is_assignable() or role.permissions.value:
-                        continue
-                    with closing(sqlite3.connect(DATABASE)) as db:
-                        member = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?", (guild.id,)).fetchone()
-                    gender = gender_config(guild.id)
-                    if role.id in ((member or ()) + (gender[:2] if gender else ())):
+                with closing(sqlite3.connect(path)) as db:
+                    row = db.execute("SELECT data FROM config WHERE guild=?", (guild.id,)).fetchone()
+                if not row:
+                    continue
+                mapping = json.loads(row[0]).get("roles", {})
+                with closing(sqlite3.connect(DATABASE)) as db:
+                    member = db.execute("SELECT role_id FROM member_roles WHERE guild_id=?", (guild.id,)).fetchone()
+                gender = gender_config(guild.id)
+                protected = set((member or ()) + (gender[:2] if gender else ()))
+                roles = {r.id:r for r in await guild.fetch_roles()}
+                for level, (name, color) in presets.items():
+                    role = roles.get(mapping.get(str(level)))
+                    if not role or role.id in protected or role.name != name or role.colour.value != color or role.permissions.value or not role.is_assignable():
                         continue
                     try:
                         await role.delete(reason="Remove retired BoomViet level rank")
-                        print(f"Level cleanup deleted {guild.id}: {role.name}", flush=True)
+                        print(f"Level cleanup deleted {role.name}", flush=True)
                     except discord.HTTPException as exc:
                         print(f"Level cleanup failed {role.id}: {exc}", flush=True)
-            except discord.HTTPException as exc:
-                print(f"Level cleanup audit failed {guild.id}: {exc}", flush=True)
-
+            except Exception as exc:
+                print(f"Level cleanup error {guild.id}: {exc}", flush=True)
 
     async def on_member_join(self, member):
         if member.bot:
