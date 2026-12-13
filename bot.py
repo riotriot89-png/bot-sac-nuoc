@@ -39,6 +39,7 @@ class Bot(commands.Bot):
         await self.load_extension("cogs.giveaway")
         await self.load_extension("cogs.greetings")
         await self.load_extension("cogs.levels")
+        await self.load_extension("cogs.telegram_bot")
         self.add_view(GenderPanel())
         self.add_view(GenderReview())
         self.add_view(GenderClose())
