@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "roles": [
+    {"name": "✦ Điều phối", "color": "#48C9B0", "hoist": true},
+    {"name": "Thành viên", "color": "#639BFF"}
+  ],
+  "categories": [
+    {
+      "name": "01 ┃ 𝗦𝗧𝗔𝗥𝗧 • Đón khách",
+      "channels": [
+        {"type": "text", "name": "📜・nội-quy", "readonly": true, "topic": "Đọc trước khi tham gia cộng đồng."},
+        {"type": "text", "name": "📣・thông-báo", "readonly": true}
+      ]
+    },
+    {
+      "name": "02 ┃ 𝗖𝗛𝗔𝗧 • Quảng trường",
+      "channels": [
+        {"type": "text", "name": "💬・trò-chuyện", "slowmode": 3},
+        {"type": "voice", "name": "🎧・Phòng tám", "limit": 8}
+      ]
+    },
+    {
+      "name": "03 ┃ 𝗧𝗘𝗔𝗠 • Nội bộ",
+      "access": ["✦ Điều phối"],
+      "channels": [
+        {"type": "text", "name": "🔒・điều-phối"},
+        {"type": "voice", "name": "🔊・Họp nhóm", "limit": 6}
+      ]
+    }
+  ]
+}
