@@ -247,7 +247,7 @@ class Ticket(commands.Cog):
             try:
                 log_ch = i.guild.get_channel(cfg[2]) or await i.guild.fetch_channel(cfg[2])
                 if not self.private_log(log_ch):
-                    return await i.followup.send("Kênh log phải riêng tư, chỉ admin được xem.", ephemeral=True)
+                    return await i.followup.send("Hãy tắt quyền Xem kênh của `@everyone` trong kênh log.", ephemeral=True)
                 existing = self.query("SELECT message FROM ticket_logs WHERE ticket=?", (t[0],))
                 if not existing:
                     lines = []
@@ -273,13 +273,13 @@ class Ticket(commands.Cog):
             await i.followup.send("Đã đóng và lưu log ticket.", ephemeral=True)
 
     def private_log(self, ch):
-        return isinstance(ch, discord.TextChannel) and not ch.permissions_for(ch.guild.default_role).view_channel and all(not ch.permissions_for(m).view_channel or m.guild_permissions.administrator or m.id == self.bot.user.id for m in ch.guild.members)
+        return isinstance(ch, discord.TextChannel) and not ch.permissions_for(ch.guild.default_role).view_channel
 
     def rows(self, sql, args=()):
         with closing(sqlite3.connect(DB)) as db:
             return db.execute(sql, args).fetchall()
 
-    @app_commands.command(description="Chọn kênh log ticket riêng tư dành cho admin")
+    @app_commands.command(description="Chọn kênh log ticket riêng tư")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
     @app_commands.checks.has_permissions(administrator=True)
@@ -287,7 +287,7 @@ class Ticket(commands.Cog):
         if not self.config(i.guild_id):
             return await i.response.send_message("Chưa thiết lập ticket.", ephemeral=True)
         if not self.private_log(kenh):
-            return await i.response.send_message("Kênh phải riêng tư, chỉ admin được xem.", ephemeral=True)
+            return await i.response.send_message("Hãy tắt quyền Xem kênh của `@everyone` trong kênh log.", ephemeral=True)
         self.query("UPDATE config SET log=? WHERE guild=?", (kenh.id, i.guild_id), True)
         await i.response.send_message(f"Đã chọn {kenh.mention} làm kênh log.", ephemeral=True)
 
