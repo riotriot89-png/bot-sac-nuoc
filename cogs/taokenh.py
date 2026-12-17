@@ -65,8 +65,8 @@ def validate(data):
             t = ch.get("type", "text")
             if t not in TYPES or n in local:
                 raise ValueError("Loại kênh sai hoặc tên trùng.")
-            if t != "voice" and (n != n.lower() or any(c.isspace() for c in n)):
-                raise ValueError("Tên kênh chữ phải viết thường, không có khoảng trắng.")
+            if t != "voice" and any(c.isspace() for c in n):
+                raise ValueError("Tên kênh chữ không được có khoảng trắng.")
             local.add(n)
             topic = ch.get("topic", "")
             slow = ch.get("slowmode", 0)
