@@ -111,6 +111,41 @@ class JsonModal(discord.ui.Modal, title="Tạo server từ JSON"):
     async def on_submit(self, interaction):
         await self.cog.preview(interaction, self.source.value)
 
+class DeleteChannels(discord.ui.Modal, title="Xác nhận xoá toàn bộ kênh"):
+    confirm = discord.ui.TextInput(label="Nhập XOA TAT CA để xác nhận", max_length=20)
+
+    def __init__(self, cog):
+        super().__init__(timeout=120)
+        self.cog = cog
+
+    async def on_submit(self, interaction):
+        guild = interaction.guild
+        if interaction.user.id != guild.owner_id or self.confirm.value != "XOA TAT CA":
+            return await interaction.response.send_message("Đã huỷ.", ephemeral=True)
+        if guild.id in self.cog.busy:
+            return await interaction.response.send_message("Đang có tác vụ khác.", ephemeral=True)
+        self.cog.busy.add(guild.id)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            channels = await guild.fetch_channels()
+            keep = {interaction.channel_id, guild.rules_channel_id, guild.public_updates_channel_id, guild.safety_alerts_channel.id if getattr(guild, "safety_alerts_channel", None) else None}
+            for channel in channels:
+                if channel.id in keep and getattr(channel, "category_id", None):
+                    keep.add(channel.category_id)
+            deleted = 0
+            failed = 0
+            for channel in sorted(channels, key=lambda c: isinstance(c, discord.CategoryChannel)):
+                if channel.id in keep:
+                    continue
+                try:
+                    await channel.delete(reason="Owner confirmed /xoakenh")
+                    deleted += 1
+                except discord.HTTPException:
+                    failed += 1
+            await interaction.followup.send(f"Đã xoá {deleted} mục, lỗi {failed}. Giữ kênh đang dùng và kênh Community bắt buộc.", ephemeral=True)
+        finally:
+            self.cog.busy.discard(guild.id)
+
 class ServerBuilder(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -123,6 +158,14 @@ class ServerBuilder(commands.Cog):
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("Chỉ Administrator được sử dụng.", ephemeral=True)
         await interaction.response.send_modal(JsonModal(self))
+
+    @app_commands.command(name="xoakenh", description="Xoá kênh và danh mục cũ, giữ kênh thiết lập")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def xoakenh(self, interaction: discord.Interaction):
+        if interaction.user.id != interaction.guild.owner_id:
+            return await interaction.response.send_message("Chỉ chủ máy chủ được xoá hàng loạt.", ephemeral=True)
+        await interaction.response.send_modal(DeleteChannels(self))
 
     async def preview(self, interaction, raw):
         if not interaction.user.guild_permissions.administrator:
