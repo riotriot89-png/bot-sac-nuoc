@@ -101,24 +101,40 @@ class Confirm(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="Đã huỷ.", view=None)
 
+class JsonModal(discord.ui.Modal, title="Tạo server từ JSON"):
+    source = discord.ui.TextInput(label="Dán nội dung JSON", style=discord.TextStyle.paragraph, max_length=4000, placeholder='{"categories": [...], "roles": [...]}')
+
+    def __init__(self, cog):
+        super().__init__(timeout=300)
+        self.cog = cog
+
+    async def on_submit(self, interaction):
+        await self.cog.preview(interaction, self.source.value)
+
 class ServerBuilder(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.busy = set()
 
-    @app_commands.command(name="taokenh", description="Tạo cấu trúc server từ file JSON")
+    @app_commands.command(name="taokenh", description="Dán JSON để tạo cấu trúc server")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
-    async def taokenh(self, interaction: discord.Interaction, file: discord.Attachment):
+    async def taokenh(self, interaction: discord.Interaction):
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("Chỉ Administrator được sử dụng.", ephemeral=True)
-        if file.size > 128 * 1024 or not file.filename.lower().endswith(".json"):
-            return await interaction.response.send_message("Chỉ nhận JSON tối đa 128 KB.", ephemeral=True)
+        await interaction.response.send_modal(JsonModal(self))
+
+    async def preview(self, interaction, raw):
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("Chỉ Administrator được sử dụng.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         try:
-            roles, cats = validate(json.loads((await file.read()).decode("utf-8-sig")))
-        except (ValueError, TypeError, discord.HTTPException) as exc:
-            return await interaction.followup.send(f"File không hợp lệ: {str(exc)[:500]}", ephemeral=True)
+            raw = raw.strip()
+            if raw.startswith("```") and raw.endswith("```"):
+                raw = raw.split("\n", 1)[1][:-3].strip()
+            roles, cats = validate(json.loads(raw))
+        except (ValueError, TypeError, IndexError) as exc:
+            return await interaction.followup.send(f"JSON không hợp lệ: {str(exc)[:500]}", ephemeral=True)
         lines = ["Role: " + r["name"] for r in roles]
         for cat in cats:
             lines.append("Category: " + cat["name"])
