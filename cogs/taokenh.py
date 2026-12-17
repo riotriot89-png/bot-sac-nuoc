@@ -120,7 +120,7 @@ class DeleteChannels(discord.ui.Modal, title="Xác nhận xoá toàn bộ kênh"
 
     async def on_submit(self, interaction):
         guild = interaction.guild
-        if interaction.user.id != guild.owner_id or self.confirm.value != "XOA TAT CA":
+        if interaction.user.id != guild.owner_id or self.confirm.value.strip().upper() != "XOA TAT CA":
             return await interaction.response.send_message("Đã huỷ.", ephemeral=True)
         if guild.id in self.cog.busy:
             return await interaction.response.send_message("Đang có tác vụ khác.", ephemeral=True)
@@ -128,21 +128,23 @@ class DeleteChannels(discord.ui.Modal, title="Xác nhận xoá toàn bộ kênh"
         try:
             await interaction.response.defer(ephemeral=True)
             channels = await guild.fetch_channels()
-            keep = {interaction.channel_id, guild.rules_channel_id, guild.public_updates_channel_id, guild.safety_alerts_channel.id if getattr(guild, "safety_alerts_channel", None) else None}
+            keep = {interaction.channel_id, getattr(guild.rules_channel, "id", None), getattr(guild.public_updates_channel, "id", None), getattr(getattr(guild, "safety_alerts_channel", None), "id", None)}
             for channel in channels:
                 if channel.id in keep and getattr(channel, "category_id", None):
                     keep.add(channel.category_id)
             deleted = 0
-            failed = 0
+            failed = []
             for channel in sorted(channels, key=lambda c: isinstance(c, discord.CategoryChannel)):
                 if channel.id in keep:
                     continue
                 try:
                     await channel.delete(reason="Owner confirmed /xoakenh")
                     deleted += 1
-                except discord.HTTPException:
-                    failed += 1
-            await interaction.followup.send(f"Đã xoá {deleted} mục, lỗi {failed}. Giữ kênh đang dùng và kênh Community bắt buộc.", ephemeral=True)
+                except discord.HTTPException as exc:
+                    failed.append(f"{channel.name}: {exc}")
+            await interaction.followup.send(f"Đã xoá {deleted} mục, lỗi {len(failed)}. Giữ kênh đang dùng và kênh Community bắt buộc.\n" + "\n".join(failed)[:1200], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except Exception as exc:
+            await interaction.followup.send(f"Lỗi xoá kênh: {type(exc).__name__}: {str(exc)[:500]}", ephemeral=True)
         finally:
             self.cog.busy.discard(guild.id)
 
