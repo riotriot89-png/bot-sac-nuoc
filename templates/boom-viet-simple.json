@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "categories": [
+    {
+      "name": "Boom Việt",
+      "channels": [
+        {"type": "text", "name": "📢・thông-báo", "readonly": true},
+        {"type": "text", "name": "💬・chat-chung"},
+        {"type": "text", "name": "❓・hỏi-đáp"},
+        {"type": "text", "name": "🎮・tìm-đội"},
+        {"type": "voice", "name": "Phòng chung"},
+        {"type": "voice", "name": "Chơi game", "limit": 8}
+      ]
+    }
+  ]
+}
