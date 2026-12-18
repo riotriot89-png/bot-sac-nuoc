@@ -35,6 +35,7 @@ class Bot(commands.Bot):
             db.commit()
 
         await self.load_extension("cogs.boomviet")
+        await self.load_extension("cogs.khovatpham")
         await self.load_extension("cogs.ticket")
         await self.load_extension("cogs.giveaway")
         await self.load_extension("cogs.greetings")
@@ -476,3 +477,4 @@ async def setgioitinhdm(i:discord.Interaction,dm_nam:app_commands.Range[str,1,20
     await i.response.send_message("Đã lưu nội dung DM.",ephemeral=True)
 
 bot.run(os.environ["DISCORD_TOKEN"])
+
