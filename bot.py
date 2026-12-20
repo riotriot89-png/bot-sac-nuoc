@@ -296,6 +296,58 @@ async def _cf_check(url):
         return False
 
 
+def _cf_state(value=None):
+    with closing(sqlite3.connect(NOEL_DB, timeout=3)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS tunnel_state (id INTEGER PRIMARY KEY, mode TEXT, live INTEGER)")
+        if value is not None:
+            db.execute("INSERT OR REPLACE INTO tunnel_state VALUES (1,?,?)", value)
+        row = db.execute("SELECT mode,live FROM tunnel_state WHERE id=1").fetchone()
+        return row or ("off", 0)
+
+
+def _cf_host():
+    import re
+    host = os.getenv("BV_TUNNEL_HOST", "").strip().lower()
+    if (os.getenv("BV_TUNNEL_TOKEN") and len(host) <= 253 and
+            re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)):
+        return host
+    return None
+
+
+async def _cf_supervise(bot):
+    delay = 10
+    while True:
+        start = asyncio.get_running_loop().time()
+        await _cf_run(bot)
+        if asyncio.get_running_loop().time() - start > 300:
+            delay = 10
+        bot.cf_info += f" Thử lại sau {delay} giây."
+        await asyncio.sleep(delay)
+        delay = min(300, delay * 2)
+
+
+async def _cf_stop(bot):
+    task = getattr(bot, "cf_task", None)
+    if task and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _cf_restore(bot):
+    try:
+        mode, live = await asyncio.to_thread(_cf_state)
+        if mode not in ("quick", "named"):
+            return
+        if mode == "named" and not _cf_host():
+            bot.cf_info = "Thiếu BV_TUNNEL_HOST hoặc BV_TUNNEL_TOKEN. Named Tunnel chưa chạy."
+            return
+        bot.cf_mode, bot.cf_wanted = mode, bool(live)
+        bot.cf_info = "Đang khôi phục Tunnel."
+        bot.cf_task = asyncio.create_task(_cf_supervise(bot))
+    except Exception:
+        bot.cf_info = "Không đọc được trạng thái Tunnel."
+
+
 async def _cf_run(bot):
     proc = reader = None
     bot.cf_live = False
@@ -307,24 +359,40 @@ async def _cf_run(bot):
         bot.cf_info = "Đang tạo kết nối Cloudflare."
         await _noel_start(bot, tunnel=True)
         port = bot.cf_runner.addresses[0][1]
+        named = bot.cf_mode == "named"
+        env = {"HOME":str(binary.parent), "PATH":"/usr/bin:/bin"}
+        args = ["--url", f"http://127.0.0.1:{port}"]
+        if named:
+            env["TUNNEL_TOKEN"] = os.environ["BV_TUNNEL_TOKEN"]
+            args = ["run"]
         proc = await asyncio.create_subprocess_exec(
-            str(binary), "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0",
-            "--url", f"http://127.0.0.1:{port}",
-            cwd=str(binary.parent), env={"HOME":str(binary.parent), "PATH":"/usr/bin:/bin"},
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            str(binary), "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0", *args,
+            cwd=str(binary.parent), env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL if named else asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT)
-        found = asyncio.get_running_loop().create_future()
-        reader = asyncio.create_task(_cf_read(proc, found))
-        url = await asyncio.wait_for(found, 60)
+        if named:
+            url = "https://" + _cf_host()
+        else:
+            found = asyncio.get_running_loop().create_future()
+            reader = asyncio.create_task(_cf_read(proc, found))
+            url = await asyncio.wait_for(found, 60)
         if not url:
-            bot.cf_info = "Cloudflare chưa cấp URL. Kiểm tra kết nối ra ngoài của VPS."
+            bot.cf_info = "Cloudflare chưa cấp URL."
             return
         bot.cf_url = url
-        bot.cf_info = "Đã cấp URL. Dùng bv tunnel để thử HTTPS."
-        await asyncio.wait_for(proc.wait(), 3600)
+        bot.cf_info = "Đang kiểm tra HTTPS."
+        while proc.returncode is None:
+            if await _cf_check(url):
+                bot.cf_live = bot.cf_wanted
+                break
+            try:
+                await asyncio.wait_for(proc.wait(), 15)
+            except asyncio.TimeoutError:
+                pass
+        await proc.wait()
         bot.cf_info = "Cloudflared đã dừng."
     except asyncio.TimeoutError:
-        bot.cf_info = "Đã hết 60 phút thử." if bot.cf_url else "Hết thời gian tải hoặc tạo Tunnel."
+        bot.cf_info = "Hết thời gian tải hoặc tạo Tunnel."
     except Exception as exc:
         bot.cf_info += f" Lỗi {type(exc).__name__}."
     finally:
@@ -352,29 +420,34 @@ async def _cf_command(bot, action):
     task = getattr(bot, "cf_task", None)
     active = task and not task.done()
     if action == "off":
-        if active:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        bot.cf_info = "Đã tắt Tunnel."
+        await _cf_stop(bot)
+        await asyncio.to_thread(_cf_state, ("off", 0))
+        bot.cf_info = "Đã tắt Tunnel và tự khởi động."
         return bot.cf_info
-    if action == "on" and not active:
+    if action in ("on", "named"):
+        mode = "named" if action == "named" or _cf_host() else "quick"
+        if mode == "named" and not _cf_host():
+            return "Cần cấu hình BV_TUNNEL_HOST và BV_TUNNEL_TOKEN trên VPS. Không gửi token qua Discord."
         if not getattr(bot, "noel_runner", None):
             return "Kiểm tra bv api trước khi bật Tunnel."
-        bot.cf_info = "Đang khởi động."
-        bot.cf_task = asyncio.create_task(_cf_run(bot))
-        return "Đang bật Quick Tunnel thử trong 60 phút. Sau 30 giây nhắn bv tunnel để xem kết quả."
+        if not active or bot.cf_mode != mode:
+            await _cf_stop(bot)
+            await asyncio.to_thread(_cf_state, (mode, 0))
+            await _cf_restore(bot)
+            return f"Đã lưu chế độ {mode}. Không giới hạn 60 phút. Nhắn bv tunnel để kiểm tra."
     if not active:
         return getattr(bot, "cf_info", "Tunnel đang tắt.") + " Dùng bv tunnel on để bật."
     url = getattr(bot, "cf_url", None)
     if not url:
         return bot.cf_info
     ok = await _cf_check(url)
-    if task is not bot.cf_task or task.done() or not bot.cf_url:
+    if task is not bot.cf_task or task.done() or bot.cf_url != url:
         return "Tunnel đã dừng."
     if not ok:
         return "Chưa xác minh được HTTPS. Thử lại bv tunnel sau 15 giây."
     if action == "game":
-        bot.cf_live = True
+        await asyncio.to_thread(_cf_state, (bot.cf_mode, 1))
+        bot.cf_wanted = bot.cf_live = True
     mode = "API chơi thử đã mở." if bot.cf_live else "Chỉ mở /health. Dùng bv tunnel game để mở API chơi thử."
     return f"HTTPS hoạt động · <{url}/health>\n{mode}\nTắt bằng bv tunnel off."
 
@@ -456,7 +529,7 @@ async def _noel_start(bot, tunnel=False):
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
-        await web.TCPSite(runner, '127.0.0.1', 0 if tunnel else 8787).start()
+        await web.TCPSite(runner, '127.0.0.1', (8788 if bot.cf_mode == "named" else 0) if tunnel else 8787).start()
     except Exception:
         await runner.cleanup()
         raise
@@ -692,7 +765,7 @@ class Bot(commands.Bot):
 
     async def close(self):
         try:
-            await _cf_command(self, "off")
+            await _cf_stop(self)
             trial = getattr(self, "tls_trial", None)
             if trial:
                 trial.cancel()
@@ -723,6 +796,7 @@ class Bot(commands.Bot):
         if self.noel_markers:
             try:
                 await _noel_start(self)
+                await _cf_restore(self)
             except Exception:
                 self.noel_runner = None
         await self.load_extension("cogs.boomviet")
@@ -761,7 +835,7 @@ class Bot(commands.Bot):
 
     async def _vps_dm(self, message):
         command = message.content.strip().split()
-        tunnel = command[:2] == ["bv", "tunnel"] and command[2:] in ([], ["on"], ["off"], ["game"])
+        tunnel = command[:2] == ["bv", "tunnel"] and command[2:] in ([], ["on"], ["off"], ["game"], ["named"])
         if not tunnel and command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
@@ -778,7 +852,10 @@ class Bot(commands.Bot):
             return
         self._vps_next = loop.time() + 5
         if tunnel:
-            report = await _cf_command(self, command[2] if len(command) == 3 else "status")
+            try:
+                report = await _cf_command(self, command[2] if len(command) == 3 else "status")
+            except sqlite3.Error:
+                report = "Lỗi lưu trạng thái Tunnel. Kiểm tra bv api."
             await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
             return
         if command[1] in ("https", "tls"):
