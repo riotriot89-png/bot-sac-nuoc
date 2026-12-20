@@ -13,6 +13,51 @@ from discord.ext import commands
 DATABASE = Path.home() / "autoreplies.sqlite3"
 
 
+def _minigame_check():
+    """Run only disposable local checks. Never touch live tables or listen publicly."""
+    import shutil
+    import socket
+    import sys
+    from tempfile import TemporaryDirectory
+
+    lines = ["**Boom Việt • Kiểm tra Minigame v1**",
+             f"Python {sys.version.split()[0]} · SQLite {sqlite3.sqlite_version}"]
+    try:
+        from aiohttp import web
+        web.Application()
+        lines.append("Thư viện API aiohttp · Sẵn sàng")
+    except Exception:
+        lines.append("Thư viện API aiohttp · Không khởi tạo được")
+    try:
+        free = shutil.disk_usage(DATABASE.parent).free
+        lines.append(f"Ổ chứa dữ liệu bot · Trống {free / 2**30:.2f} GiB")
+    except OSError:
+        lines.append("Dung lượng trống · Chưa xác định")
+    try:
+        with TemporaryDirectory(dir=DATABASE.parent, prefix=".bv-check-") as folder:
+            path = Path(folder) / "check.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE probe (n INTEGER)")
+                db.execute("INSERT INTO probe VALUES (1)")
+                db.commit()
+            with closing(sqlite3.connect(path)) as db:
+                if db.execute("SELECT n FROM probe").fetchone() != (1,):
+                    raise sqlite3.DatabaseError()
+        lines.append("SQLite tạm cạnh dữ liệu bot · Ghi và đọc lại được")
+    except (OSError, sqlite3.Error):
+        lines.append("SQLite tạm · Lỗi tạo, ghi, đọc hoặc dọn tệp")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+        lines.append("TCP nội bộ · Mở được cổng tạm, đã đóng")
+    except OSError:
+        lines.append("TCP nội bộ · Không mở được cổng tạm")
+    lines.extend(["Chưa xác minh HTTPS từ ngoài vào VPS hoặc dữ liệu sau khi deploy.",
+                  "Dùng bv vps sau 5 giây để xem CPU, RAM và mạng đi ra."])
+    return "\n".join(lines)
+
+
 def _vps_limits(proc=Path("/proc/self")):
     """Read accessible Linux cgroup ancestors, including systemd service limits."""
     def read(path):
@@ -220,7 +265,8 @@ class Bot(commands.Bot):
                 print(f"Auto role {member.id}: {exc}", flush=True)
 
     async def _vps_dm(self, message):
-        if message.content.strip().split() != ["bv", "vps"]:
+        command = message.content.strip().split()
+        if command not in (["bv", "vps"], ["bv", "check"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -235,6 +281,15 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
+        if command[1] == "check":
+            try:
+                report = await asyncio.wait_for(
+                    loop.run_in_executor(None, _minigame_check), timeout=8
+                )
+            except Exception:
+                report = "Không hoàn tất kiểm tra Minigame. Hãy thử lại sau."
+            await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
+            return
         snapshot, network = await asyncio.gather(
             loop.run_in_executor(None, _vps_snapshot), _vps_network(), return_exceptions=True
         )
