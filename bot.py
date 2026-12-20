@@ -51,6 +51,155 @@ def _noel_score(seed, trail):
     return score
 
 
+def _event(db, now):
+    enabled, start, end, a, b, c = db.execute("SELECT * FROM noel_event").fetchone()
+    return dict(enabled=bool(enabled), start=start, end=end, prizes=[a,b,c],
+                open=bool(enabled and start <= now and (not end or now < end)))
+
+
+def _manage(db, data, now):
+    op = data.get("op")
+    if op in ("login","configure"):
+        import secrets, hashlib, re
+        password, user = data.get("password"), data.get("user")
+        if not isinstance(password,str) or not 8 <= len(password) <= 128 or not isinstance(user,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}",user):
+            raise ValueError
+        stored = db.execute("SELECT user,salt,digest FROM noel_auth").fetchone()
+        salt = stored[1] if op=="login" and stored else secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256",password.encode(),salt,600000)
+        if op=="login":
+            if not stored or user!=stored[0] or not secrets.compare_digest(stored[2],digest):
+                raise PermissionError
+        else:
+            db.execute("DELETE FROM noel_auth")
+            db.execute("INSERT INTO noel_auth VALUES (?,?,?)",(user,salt,digest))
+            db.execute("INSERT INTO noel_log VALUES (?,?)",(now,"Đổi tài khoản qua Discord"))
+        return {}
+    if op == "settings":
+        values = [data.get("start"), data.get("end")]
+        prizes = data.get("prizes")
+        if (type(data.get("enabled")) is not bool or not isinstance(prizes,list) or len(prizes)!=3
+            or any(type(n) is not int or not 0<=n<=100000 for n in prizes)
+            or any(type(n) is not int or not 0<=n<4102444800000 for n in values)
+            or (values[1] and values[1]<=values[0])):
+            raise ValueError
+        db.execute("UPDATE noel_event SET enabled=?,start=?,end=?,a=?,b=?,c=?",
+                   (data["enabled"],*values,*prizes))
+        note = f"Cập nhật sự kiện · {data['enabled']} · {values} · {prizes}"
+    elif op in ("edit","reset","all"):
+        reason = data.get("reason")
+        if not isinstance(reason,str) or not 1<=len(reason.strip())<=120:
+            raise ValueError
+        if op == "all":
+            if data.get("confirm")!="RESET" or _event(db,now)["enabled"]:
+                raise ValueError
+            count = db.execute("UPDATE official SET archived=1 WHERE archived=0").rowcount
+            note = f"Đặt lại toàn bộ ({count})"
+        else:
+            player = data.get("player")
+            if not isinstance(player,str) or not 1<=len(player)<=24:
+                raise ValueError
+            if op == "reset":
+                count = db.execute("UPDATE official SET archived=1 WHERE player=? COLLATE NOCASE AND archived=0",(player,)).rowcount
+                if not count:
+                    raise ValueError
+                note = f"Đặt lại {player} ({count})"
+            else:
+                rid, old, new = (data.get(k) for k in ("rid","old","score"))
+                if any(type(n) is not int or not 0<=n<=2147483647 for n in (rid,old,new)) or new>100000:
+                    raise ValueError
+                if db.execute("UPDATE official SET score=? WHERE rowid=? AND player=? AND score=? AND archived=0",
+                              (new,rid,player,old)).rowcount!=1:
+                    raise ValueError
+                note = f"{player} · lượt {rid} · {old} → {new}"
+        note += " · " + reason.strip()
+    elif op != "view":
+        raise ValueError
+    if op != "view":
+        db.execute("INSERT INTO noel_log VALUES (?,?)",(now,note))
+    query = data.get("filter","")
+    page = data.get("page",0)
+    if not isinstance(query,str) or len(query)>24 or type(page) is not int or not 0<=page<=1000000:
+        raise ValueError
+    rows=db.execute("""SELECT rowid,player,score,finished FROM official
+        WHERE archived=0 AND finished IS NOT NULL AND instr(lower(player),lower(?))>0
+        ORDER BY score DESC,finished,rowid LIMIT 51 OFFSET ?""",(query,page*50)).fetchall()
+    return dict(event=_event(db,now),rows=rows[:50],more=len(rows)>50,
+                log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
+
+
+async def _admin_request(bot, data):
+    import secrets
+    from aiohttp import web
+    now = asyncio.get_running_loop().time()
+    login = data.get("op")=="login"
+    field = "admin_code" if login else "admin_session"
+    expected, expiry = getattr(bot,field,("",0))
+    token = data.pop("token",None)
+    if (not expected or now>=expiry or not isinstance(token,str) or not token.isascii()
+            or not secrets.compare_digest(expected,token)):
+        raise web.HTTPUnauthorized()
+    if login:
+        bot.admin_code = ("",0)
+    elif data.get("op")=="configure":
+        raise web.HTTPForbidden()
+    elif data.get("op")=="logout":
+        bot.admin_session = ("",0)
+        return {}
+    try:
+        generation = getattr(bot,"admin_generation",0)
+        result = await asyncio.to_thread(_noel_query,"admin",data)
+    except PermissionError:
+        raise web.HTTPUnauthorized()
+    if login:
+        if generation != getattr(bot,"admin_generation",0):
+            raise web.HTTPUnauthorized()
+        session = secrets.token_urlsafe(32)
+        bot.admin_session = (session,now+1800)
+        return {"token":session}
+    return result
+
+
+class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"):
+    username = discord.ui.TextInput(label="Tài khoản", default="bvadmin", min_length=3, max_length=32)
+    password = discord.ui.TextInput(label="Mật khẩu mới (hiện rõ khi nhập)", min_length=8, max_length=128)
+    repeat = discord.ui.TextInput(label="Nhập lại mật khẩu", min_length=8, max_length=128)
+
+    def __init__(self, owner):
+        super().__init__(timeout=180)
+        self.owner = owner
+
+    async def on_submit(self, interaction):
+        if interaction.guild_id is not None or interaction.user.id != self.owner:
+            return
+        app = interaction.client.application
+        if not app or self.owner != (app.team.owner_id if app.team else app.owner.id):
+            return
+        if self.password.value != self.repeat.value:
+            return await interaction.response.send_message("Mật khẩu không khớp.",ephemeral=True)
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        try:
+            await asyncio.to_thread(_noel_query,"admin",dict(op="configure",user=self.username.value,password=self.password.value))
+        except (sqlite3.Error, ValueError):
+            return await interaction.followup.send("Chưa lưu được. Tên dùng chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.",ephemeral=True)
+        bot = interaction.client
+        bot.admin_generation = getattr(bot,"admin_generation",0)+1
+        bot.admin_session = bot.admin_code = ("",0)
+        await interaction.followup.send("Đã lưu và thu hồi phiên cũ. Nhắn bv admin để lấy mã đăng nhập.",ephemeral=True)
+
+
+class _AdminSetup(discord.ui.View):
+    def __init__(self, owner):
+        super().__init__(timeout=180)
+        self.owner = owner
+
+    @discord.ui.button(label="Đặt hoặc đổi tài khoản",style=discord.ButtonStyle.primary)
+    async def configure(self, interaction, button):
+        if interaction.guild_id is None and interaction.user.id==self.owner:
+            await interaction.response.send_modal(_AdminForm(self.owner))
+            self.stop()
+
+
 def _noel_query(action, data):
     import re
     import time
@@ -58,47 +207,64 @@ def _noel_query(action, data):
     now = int(time.time() * 1000)
     with closing(sqlite3.connect(NOEL_DB, timeout=2)) as db, db:
         if action == 'init':
-            db.execute("""CREATE TABLE IF NOT EXISTS rounds (
+            db.execute("""CREATE TABLE IF NOT EXISTS official (
                 ticket TEXT PRIMARY KEY, player TEXT NOT NULL, seed INTEGER NOT NULL,
-                started INTEGER NOT NULL, score INTEGER, finished INTEGER)""")
-            db.execute("CREATE INDEX IF NOT EXISTS pending ON rounds(started) WHERE finished IS NULL")
+                started INTEGER NOT NULL, score INTEGER, finished INTEGER, archived INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("CREATE INDEX IF NOT EXISTS official_pending ON official(started) WHERE finished IS NULL")
+            db.execute("CREATE TABLE IF NOT EXISTS noel_auth(user TEXT,salt BLOB,digest BLOB)")
+            db.execute("CREATE TABLE IF NOT EXISTS noel_event(enabled INTEGER,start INTEGER,end INTEGER,a INTEGER,b INTEGER,c INTEGER)")
+            db.execute("INSERT INTO noel_event SELECT 0,0,0,50,30,10 WHERE NOT EXISTS (SELECT 1 FROM noel_event)")
+            db.execute("CREATE TABLE IF NOT EXISTS noel_log(at INTEGER,note TEXT)")
             return
+        if action == 'admin':
+            db.execute("BEGIN IMMEDIATE")
+            return _manage(db,data,now)
+        if action == 'event':
+            return _event(db,now)
         if action == 'health':
-            db.execute("SELECT 1 FROM rounds LIMIT 1")
-            return {'service':'bv-noel-trial', 'version':2}
+            db.execute("SELECT 1 FROM official LIMIT 1")
+            return {'service':'bv-noel-v3', 'version':3}
         if action == 'rank':
             rows = db.execute("""WITH best AS (
                 SELECT player, score, finished, row_number() OVER (
                 PARTITION BY lower(player) ORDER BY score DESC, finished, rowid) AS rn
-                FROM rounds WHERE finished IS NOT NULL)
+                FROM official WHERE archived=0 AND finished IS NOT NULL)
                 SELECT player, score FROM best WHERE rn=1 ORDER BY score DESC, finished, player LIMIT 100""")
             return [{'id':p[:1]+'***'+(p[-1:] if len(p)>3 else ''), 'score':s} for p,s in rows]
         if action == 'start':
+            db.execute("BEGIN IMMEDIATE")
+            event = _event(db,now)
+            if not event["open"] or (event["end"] and now+60000>=event["end"]):
+                raise ValueError
             player = data.get('id')
             if not isinstance(player, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,24}', player):
                 raise ValueError
             ticket, seed = secrets.token_urlsafe(32), secrets.randbits(32)
-            db.execute("DELETE FROM rounds WHERE finished IS NULL AND started < ?", (now-900000,))
-            if db.execute("SELECT count(*) FROM rounds WHERE finished IS NULL").fetchone()[0] >= 3000:
+            db.execute("DELETE FROM official WHERE finished IS NULL AND started < ?", (now-900000,))
+            if db.execute("SELECT count(*) FROM official WHERE archived=0 AND finished IS NULL").fetchone()[0] >= 3000:
                 raise OverflowError
-            db.execute("INSERT INTO rounds(ticket,player,seed,started) VALUES(?,?,?,?)",
+            db.execute("INSERT INTO official(ticket,player,seed,started) VALUES(?,?,?,?)",
                        (ticket, player, seed, now))
             return {'seed':seed, 'ticket':ticket}
         ticket = data.get('ticket')
         if not isinstance(ticket, str) or len(ticket) != 43:
             raise ValueError
-        row = db.execute("SELECT player,seed,started,finished FROM rounds WHERE ticket=?", (ticket,)).fetchone()
+        if action == "finish":
+            db.execute("BEGIN IMMEDIATE")
+            if not _event(db,now)["open"]:
+                raise ValueError
+        row = db.execute("SELECT player,seed,started,finished FROM official WHERE archived=0 AND ticket=?", (ticket,)).fetchone()
         if not row:
             raise ValueError
         player, seed, started, finished = row
         if action == 'history' and finished is not None:
             # A self-entered ID is not proof of identity. Return only this receipt.
-            score = db.execute("SELECT score FROM rounds WHERE ticket=?", (ticket,)).fetchone()[0]
+            score = db.execute("SELECT score FROM official WHERE ticket=?", (ticket,)).fetchone()[0]
             return {'score':score, 'at':finished}
         if action != 'finish' or finished is not None or not 60000 <= now-started <= 900000:
             raise ValueError
         score = _noel_score(seed, data.get('trail'))
-        if db.execute("UPDATE rounds SET score=?,finished=? WHERE ticket=? AND finished IS NULL",
+        if db.execute("UPDATE official SET score=?,finished=? WHERE ticket=? AND finished IS NULL",
                       (score,now,ticket)).rowcount != 1:
             raise ValueError
         return {'score':score, 'at':now}
@@ -180,7 +346,7 @@ async def _tls_trial(bot):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client:
             async with client.get(f"https://127.0.0.1:{port}/health",
                                   server_hostname=host, allow_redirects=False) as r:
-                if r.status != 200 or (await r.json()).get("service") != "bv-noel-trial":
+                if r.status != 200 or (await r.json()).get("service") != "bv-noel-v3":
                     raise RuntimeError
         await local.stop()
         await web.TCPSite(runner, host, 443, ssl_context=context).start()
@@ -291,7 +457,7 @@ async def _cf_check(url):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client:
             async with client.get(url+"/health", allow_redirects=False) as r:
-                return r.status == 200 and (await r.json()).get("service") == "bv-noel-trial"
+                return r.status == 200 and (await r.json()).get("service") == "bv-noel-v3"
     except Exception:
         return False
 
@@ -448,7 +614,7 @@ async def _cf_command(bot, action):
     if action == "game":
         await asyncio.to_thread(_cf_state, (bot.cf_mode, 1))
         bot.cf_wanted = bot.cf_live = True
-    mode = "API chơi thử đã mở." if bot.cf_live else "Chỉ mở /health. Dùng bv tunnel game để mở API chơi thử."
+    mode = "API Minigame đã mở." if bot.cf_live else "Chỉ mở /health. Dùng bv tunnel game để mở API Minigame."
     return f"HTTPS hoạt động · <{url}/health>\n{mode}\nTắt bằng bv tunnel off."
 
 
@@ -463,7 +629,7 @@ async def _noel_start(bot, tunnel=False):
         if origin not in {"https://abcdzxx.vercel.app", "https://minigame.boomviet.com"}:
             raise web.HTTPForbidden()
         if request.method == "OPTIONS":
-            method = {"health": "GET", "rank": "GET", "start": "POST",
+            method = {"event":"GET", "admin":"POST", "health": "GET", "rank": "GET", "start": "POST",
                       "finish": "POST", "history": "POST"}.get(request.path[1:])
             if not method or request.headers.get("Access-Control-Request-Method") != method:
                 raise web.HTTPForbidden()
@@ -513,7 +679,10 @@ async def _noel_start(bot, tunnel=False):
                     data = await asyncio.wait_for(request.json(), 5)
                     if type(data) is not dict:
                         raise ValueError
-                result = await asyncio.to_thread(_noel_query, action, data)
+                if action=="admin":
+                    result = await _admin_request(bot,data)
+                else:
+                    result = await asyncio.to_thread(_noel_query, action, data)
                 return web.json_response(result, headers={'Cache-Control':'no-store'})
         except (ValueError, RecursionError, LookupError):
             raise web.HTTPBadRequest()
@@ -522,9 +691,9 @@ async def _noel_start(bot, tunnel=False):
         except (sqlite3.Error, asyncio.TimeoutError):
             raise web.HTTPServiceUnavailable()
 
-    for action in ('health','rank'):
+    for action in ('health','rank','event'):
         app.router.add_get('/'+action, handle)
-    for action in ('start','finish','history'):
+    for action in ('start','finish','history','admin'):
         app.router.add_post('/'+action, handle)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -543,7 +712,7 @@ async def _noel_status(bot):
     import aiohttp
     markers = getattr(bot, 'noel_markers', {})
     if not markers:
-        return 'Minigame v2 · Lỗi mở SQLite riêng.'
+        return 'Minigame v3 · Lỗi mở SQLite riêng.'
     persistence = ('Đã đọc được dấu từ bản trước.' if 1 in markers else
                    'Chưa thấy dấu bản đầu. Có thể VPS đã bỏ qua bản đó.')
     status = 'API nội bộ chưa chạy.'
@@ -551,11 +720,11 @@ async def _noel_status(bot):
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as client:
                 async with client.get('http://127.0.0.1:8787/health', allow_redirects=False) as r:
-                    if r.status == 200 and (await r.json()).get('service') == 'bv-noel-trial':
+                    if r.status == 200 and (await r.json()).get('service') == 'bv-noel-v3':
                         status = 'API nội bộ và bảng lượt chơi hoạt động.'
         except Exception:
             status = 'Không đọc được trạng thái API nội bộ.'
-    return (f"**Boom Việt • Minigame v2**\nSQLite · Mốc {markers[2]}\n{persistence}\n{status}"
+    return (f"**Boom Việt • Minigame v3**\nSQLite · Mốc {markers[2]}\n{persistence}\n{status}"
             "\nAPI nội bộ 127.0.0.1:8787. Xem kết nối Cloudflare bằng bv tunnel.")
 
 
@@ -836,7 +1005,7 @@ class Bot(commands.Bot):
     async def _vps_dm(self, message):
         command = message.content.strip().split()
         tunnel = command[:2] == ["bv", "tunnel"] and command[2:] in ([], ["on"], ["off"], ["game"], ["named"])
-        if not tunnel and command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
+        if not tunnel and command not in (["bv","admin"], ["bv","admin","setup"], ["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -851,6 +1020,15 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
+        if command[1]=="admin":
+            if len(command)==3:
+                await message.channel.send("Đổi tài khoản sẽ hủy phiên quản trị cũ. Dùng mật khẩu riêng, không gửi vào chat. Biểu mẫu Discord hiển thị rõ mật khẩu khi nhập.",view=_AdminSetup(owner_id))
+            else:
+                import secrets
+                code = secrets.token_urlsafe(16)
+                self.admin_code = (code,loop.time()+180)
+                await message.channel.send(f"Mã một lần (3 phút) · `{code}`\nChỉ nhập tại https://abcdzxx.vercel.app/admin/ · Không chia sẻ mã.",delete_after=180)
+            return
         if tunnel:
             try:
                 report = await _cf_command(self, command[2] if len(command) == 3 else "status")
