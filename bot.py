@@ -239,7 +239,147 @@ async def _direct_status(bot):
     return "\n".join(lines)
 
 
-async def _noel_start(bot):
+async def _cf_binary():
+    import hashlib
+    import platform
+    import tempfile
+    import aiohttp
+    builds = {
+        "x86_64": ("amd64", "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"),
+        "aarch64": ("arm64", "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"),
+    }
+    arch, digest = builds[platform.machine()]
+    folder = Path.home()/".boomviet-quick"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    binary = folder/"cloudflared-2026.12.2"
+    def valid(path):
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest() == digest
+    if binary.is_file() and await asyncio.to_thread(valid, binary):
+        return binary
+    url = "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-" + arch
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        dest = Path(tmp)/"download"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150)) as client:
+            async with client.get(url, raise_for_status=True) as r:
+                if r.url.scheme != "https":
+                    raise ValueError
+                with dest.open("wb") as f:
+                    async for block in r.content.iter_chunked(131072):
+                        if f.tell()+len(block) > 100*1024*1024:
+                            raise ValueError
+                        f.write(block)
+        if not await asyncio.to_thread(valid, dest):
+            raise ValueError
+        dest.chmod(0o700)
+        dest.replace(binary)
+    return binary
+
+
+async def _cf_read(proc, future):
+    import re
+    async for line in proc.stdout:
+        match = re.search(rb"https://[a-z0-9-]+\.trycloudflare\.com(?=\s|$)", line)
+        if match and not future.done():
+            future.set_result(match[0].decode())
+    if not future.done():
+        future.set_result(None)
+
+
+async def _cf_check(url):
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client:
+            async with client.get(url+"/health", allow_redirects=False) as r:
+                return r.status == 200 and (await r.json()).get("service") == "bv-noel-trial"
+    except Exception:
+        return False
+
+
+async def _cf_run(bot):
+    proc = reader = None
+    bot.cf_live = False
+    bot.cf_url = None
+    bot.cf_runner = None
+    try:
+        bot.cf_info = "Đang tải và xác minh cloudflared."
+        binary = await _cf_binary()
+        bot.cf_info = "Đang tạo kết nối Cloudflare."
+        await _noel_start(bot, tunnel=True)
+        port = bot.cf_runner.addresses[0][1]
+        proc = await asyncio.create_subprocess_exec(
+            str(binary), "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0",
+            "--url", f"http://127.0.0.1:{port}",
+            cwd=str(binary.parent), env={"HOME":str(binary.parent), "PATH":"/usr/bin:/bin"},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
+        found = asyncio.get_running_loop().create_future()
+        reader = asyncio.create_task(_cf_read(proc, found))
+        url = await asyncio.wait_for(found, 60)
+        if not url:
+            bot.cf_info = "Cloudflare chưa cấp URL. Kiểm tra kết nối ra ngoài của VPS."
+            return
+        bot.cf_url = url
+        bot.cf_info = "Đã cấp URL. Dùng bv tunnel để thử HTTPS."
+        await asyncio.wait_for(proc.wait(), 3600)
+        bot.cf_info = "Cloudflared đã dừng."
+    except asyncio.TimeoutError:
+        bot.cf_info = "Đã hết 60 phút thử." if bot.cf_url else "Hết thời gian tải hoặc tạo Tunnel."
+    except Exception as exc:
+        bot.cf_info += f" Lỗi {type(exc).__name__}."
+    finally:
+        bot.cf_url = None
+        bot.cf_live = False
+        if bot.cf_runner:
+            await bot.cf_runner.cleanup()
+            bot.cf_runner = None
+        if proc and proc.returncode is None:
+            try:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), 5)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            except ProcessLookupError:
+                pass
+        if reader:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+
+async def _cf_command(bot, action):
+    task = getattr(bot, "cf_task", None)
+    active = task and not task.done()
+    if action == "off":
+        if active:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        bot.cf_info = "Đã tắt Tunnel."
+        return bot.cf_info
+    if action == "on" and not active:
+        if not getattr(bot, "noel_runner", None):
+            return "Kiểm tra bv api trước khi bật Tunnel."
+        bot.cf_info = "Đang khởi động."
+        bot.cf_task = asyncio.create_task(_cf_run(bot))
+        return "Đang bật Quick Tunnel thử trong 60 phút. Sau 30 giây nhắn bv tunnel để xem kết quả."
+    if not active:
+        return getattr(bot, "cf_info", "Tunnel đang tắt.") + " Dùng bv tunnel on để bật."
+    url = getattr(bot, "cf_url", None)
+    if not url:
+        return bot.cf_info
+    ok = await _cf_check(url)
+    if task is not bot.cf_task or task.done() or not bot.cf_url:
+        return "Tunnel đã dừng."
+    if not ok:
+        return "Chưa xác minh được HTTPS. Thử lại bv tunnel sau 15 giây."
+    if action == "game":
+        bot.cf_live = True
+    mode = "API chơi thử đã mở." if bot.cf_live else "Chỉ mở /health. Dùng bv tunnel game để mở API chơi thử."
+    return f"HTTPS hoạt động · <{url}/health>\n{mode}\nTắt bằng bv tunnel off."
+
+
+async def _noel_start(bot, tunnel=False):
     from aiohttp import web
     await asyncio.to_thread(_noel_query, 'init', {})
     @web.middleware
@@ -273,7 +413,21 @@ async def _noel_start(bot):
     app = web.Application(client_max_size=16384, middlewares=[browser_origin])
     slots = asyncio.Semaphore(4)
 
+    budgets = {}
     async def handle(request):
+        if tunnel:
+            if request.path != "/health" and not bot.cf_live:
+                raise web.HTTPNotFound()
+            if request.path != "/health" and not request.headers.get("Origin"):
+                raise web.HTTPForbidden()
+            minute = int(asyncio.get_running_loop().time() // 60)
+            if minute != budgets.get(None):
+                budgets.clear()
+                budgets[None] = minute
+            key = (request.headers.get("CF-Connecting-IP", "unknown"), request.path)
+            if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path == "/start" else 90):
+                raise web.HTTPTooManyRequests()
+            budgets[key] = budgets.get(key, 0) + 1
         action = request.path[1:]
         try:
             if slots.locked():
@@ -302,11 +456,14 @@ async def _noel_start(bot):
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
-        await web.TCPSite(runner, '127.0.0.1', 8787).start()
+        await web.TCPSite(runner, '127.0.0.1', 0 if tunnel else 8787).start()
     except Exception:
         await runner.cleanup()
         raise
-    bot.noel_runner = runner
+    if tunnel:
+        bot.cf_runner = runner
+    else:
+        bot.noel_runner = runner
 
 
 async def _noel_status(bot):
@@ -326,7 +483,7 @@ async def _noel_status(bot):
         except Exception:
             status = 'Không đọc được trạng thái API nội bộ.'
     return (f"**Boom Việt • Minigame v2**\nSQLite · Mốc {markers[2]}\n{persistence}\n{status}"
-            "\nChỉ chạy thử trên 127.0.0.1:8787. Chưa kết nối HTTPS với web.")
+            "\nAPI nội bộ 127.0.0.1:8787. Xem kết nối Cloudflare bằng bv tunnel.")
 
 
 def _minigame_check():
@@ -535,6 +692,7 @@ class Bot(commands.Bot):
 
     async def close(self):
         try:
+            await _cf_command(self, "off")
             trial = getattr(self, "tls_trial", None)
             if trial:
                 trial.cancel()
@@ -603,7 +761,8 @@ class Bot(commands.Bot):
 
     async def _vps_dm(self, message):
         command = message.content.strip().split()
-        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
+        tunnel = command[:2] == ["bv", "tunnel"] and command[2:] in ([], ["on"], ["off"], ["game"])
+        if not tunnel and command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -618,6 +777,10 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
+        if tunnel:
+            report = await _cf_command(self, command[2] if len(command) == 3 else "status")
+            await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
+            return
         if command[1] in ("https", "tls"):
             try:
                 report = await (_tls_trial(self) if command[1] == "tls" else _direct_status(self))
