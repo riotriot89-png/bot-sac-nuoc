@@ -13,6 +13,18 @@ from discord.ext import commands
 DATABASE = Path.home() / "autoreplies.sqlite3"
 
 
+NOEL_DB = DATABASE.with_name("boomviet_noel_trial.sqlite3")
+
+
+def _noel_storage(version):
+    import secrets
+    NOEL_DB.touch(mode=0o600, exist_ok=True)
+    with closing(sqlite3.connect(NOEL_DB, timeout=3)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS readiness (version INTEGER PRIMARY KEY, marker TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO readiness VALUES (?,?)", (version, secrets.token_hex(5)))
+        return dict(db.execute("SELECT version, marker FROM readiness"))
+
+
 def _minigame_check():
     """Run only disposable local checks. Never touch live tables or listen publicly."""
     import shutil
@@ -230,6 +242,10 @@ class Bot(commands.Bot):
             db.execute("CREATE TABLE IF NOT EXISTS member_roles (guild_id INTEGER PRIMARY KEY, role_id INTEGER NOT NULL)")
             db.commit()
 
+        try:
+            self.noel_markers = await asyncio.to_thread(_noel_storage, 1)
+        except Exception:
+            self.noel_markers = {}
         await self.load_extension("cogs.boomviet")
         await self.load_extension("cogs.khovatpham")
         await self.load_extension("cogs.ticket")
