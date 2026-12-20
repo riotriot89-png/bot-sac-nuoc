@@ -104,10 +104,78 @@ def _noel_query(action, data):
         return {'score':score, 'at':now}
 
 
+async def _direct_status(bot):
+    import ipaddress
+    import socket
+    import ssl
+
+    lines = ["**Boom Việt • Kết nối trực tiếp v1**",
+             "API trò chơi · " + ("Nội bộ 127.0.0.1:8787" if getattr(bot, "noel_runner", None)
+                                  else "Chưa chạy")]
+    for family, target, label in ((socket.AF_INET, "1.1.1.1", "IPv4"),
+                                  (socket.AF_INET6, "2606:4700:4700::1111", "IPv6")):
+        try:
+            # UDP connect selects a local source address without sending a datagram.
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 443))
+                ip = ipaddress.ip_address(sock.getsockname()[0])
+        except (OSError, ValueError):
+            lines.append(label + " · Chưa xác định được tuyến mạng")
+            continue
+        if not ip.is_global or ip.is_multicast:
+            lines.append(label + " · Địa chỉ nguồn không công khai, có thể qua NAT")
+        else:
+            lines.append(f"{label} · Địa chỉ nguồn công khai `{ip}`")
+        # Test only the local source address. No arbitrary targets from chat.
+        try:
+            context = ssl.create_default_context()
+            _, writer = await asyncio.wait_for(asyncio.open_connection(
+                str(ip), 443, family=family, ssl=context, server_hostname=str(ip)), 3)
+            writer.close()
+            result = "TLS hợp lệ cho IP tại máy"
+        except ssl.SSLCertVerificationError:
+            result = "Có TLS, chứng chỉ chưa xác minh được theo IP"
+        except ConnectionRefusedError:
+            result = "Máy từ chối kết nối nội bộ"
+        except (OSError, asyncio.TimeoutError):
+            result = "Chưa xác minh được TLS tại máy"
+        lines.append(f"{label} cổng 443 · {result}")
+    lines.append("Chưa thử từ Internet. HTTPS theo tên miền có thể khác kết quả theo IP.")
+    return "\n".join(lines)
+
+
 async def _noel_start(bot):
     from aiohttp import web
     await asyncio.to_thread(_noel_query, 'init', {})
-    app = web.Application(client_max_size=16384)
+    @web.middleware
+    async def browser_origin(request, handler):
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return await handler(request)
+        if origin not in {"https://abcdzxx.vercel.app", "https://minigame.boomviet.com"}:
+            raise web.HTTPForbidden()
+        if request.method == "OPTIONS":
+            method = {"health": "GET", "rank": "GET", "start": "POST",
+                      "finish": "POST", "history": "POST"}.get(request.path[1:])
+            if not method or request.headers.get("Access-Control-Request-Method") != method:
+                raise web.HTTPForbidden()
+            response = web.Response(status=204, headers={
+                "Access-Control-Allow-Methods": method,
+                "Access-Control-Allow-Headers": "Content-Type",
+                "Cache-Control": "no-store",
+            })
+        else:
+            try:
+                response = await handler(request)
+            except web.HTTPException as exc:
+                exc.headers["Access-Control-Allow-Origin"] = origin
+                exc.headers.add("Vary", "Origin")
+                raise
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers.add("Vary", "Origin")
+        return response
+
+    app = web.Application(client_max_size=16384, middlewares=[browser_origin])
     slots = asyncio.Semaphore(4)
 
     async def handle(request):
@@ -436,7 +504,7 @@ class Bot(commands.Bot):
 
     async def _vps_dm(self, message):
         command = message.content.strip().split()
-        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"]):
+        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -451,6 +519,13 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
+        if command[1] == "https":
+            try:
+                report = await _direct_status(self)
+            except Exception:
+                report = "Chưa kiểm tra được HTTPS trên máy."
+            await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
+            return
         if command[1] == "api":
             await message.channel.send(await _noel_status(self), allowed_mentions=discord.AllowedMentions.none())
             return
