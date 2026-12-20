@@ -13,6 +13,99 @@ from discord.ext import commands
 DATABASE = Path.home() / "autoreplies.sqlite3"
 
 
+def _vps_limits(proc=Path("/proc/self")):
+    """Read accessible Linux cgroup ancestors, including systemd service limits."""
+    def read(path):
+        try:
+            return path.read_text().strip()
+        except (OSError, UnicodeError):
+            return ""
+
+    groups = {}
+    for line in read(proc / "cgroup").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3:
+            for controller in parts[1].split(","):
+                groups[controller] = Path(parts[2])
+
+    def levels(controller):
+        for line in read(proc / "mountinfo").splitlines():
+            left, _, right = line.partition(" - ")
+            fields, fs = left.split(), right.split()
+            if len(fields) < 5 or len(fs) < 3:
+                continue
+            version = fs[0]
+            if version == "cgroup2":
+                group = groups.get("")
+            elif version == "cgroup" and controller in fs[2].split(","):
+                group = groups.get(controller)
+            else:
+                continue
+            if group is None or ".." in group.parts or not group.is_absolute():
+                continue
+            root, mount = (Path(x.replace(r"\040", " ")) for x in fields[3:5])
+            try:
+                relative = group.relative_to(root)
+            except ValueError:
+                # A namespace can report / even for a mounted subtree.
+                relative = group.relative_to("/")
+            current = mount / relative
+            if not current.is_dir():
+                continue
+            while True:
+                yield current, version == "cgroup2"
+                if current == mount:
+                    break
+                current = current.parent
+
+    def limit(values, unit):
+        if not values:
+            return "không đọc được"
+        value = min(values)
+        return "không thấy giới hạn" if value == float("inf") else unit(value)
+
+    quotas, memory = [], []
+    for folder, v2 in levels("cpu"):
+        try:
+            if v2:
+                quota, period = read(folder / "cpu.max").split()
+            else:
+                quota = read(folder / "cpu.cfs_quota_us")
+                period = read(folder / "cpu.cfs_period_us")
+            quotas.append(float("inf") if quota in ("max", "-1") else int(quota) / int(period))
+        except (ValueError, ZeroDivisionError):
+            continue
+    for folder, v2 in levels("memory"):
+        raw = read(folder / ("memory.max" if v2 else "memory.limit_in_bytes"))
+        if raw == "max" or (raw.isdigit() and int(raw) >= 2**60):
+            memory.append(float("inf"))
+        elif raw.isdigit():
+            memory.append(int(raw))
+    return [
+        "Trần CPU · " + limit(quotas, lambda x: f"{x:.3g} vCPU"),
+        "Trần RAM · " + limit(memory, lambda x: f"{x / 2**30:.2f} GiB"),
+    ]
+
+
+async def _vps_network():
+    import aiohttp
+
+    async def check(session, host):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            async with session.head("https://" + host + "/", allow_redirects=False) as response:
+                ms = (loop.time() - start) * 1000
+                return f"{host} · HTTP {response.status} · {ms:.0f} ms"
+        except asyncio.TimeoutError:
+            return f"{host} · quá 4 giây"
+        except (aiohttp.ClientError, OSError):
+            return f"{host} · lỗi kết nối HTTPS"
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
+        return await asyncio.gather(check(session, "vercel.com"), check(session, "supabase.com"))
+
+
 # Private, read-only Linux diagnostics. No user input is passed to the OS.
 def _vps_snapshot():
     import shutil
@@ -26,7 +119,16 @@ def _vps_snapshot():
     def size(n):
         return f"{n / (1024 ** 3):.2f} GiB"
 
-    lines = ["**Boom Việt • Trạng thái VPS**"]
+    lines = ["**Boom Việt • VPS v2 | Linux**"]
+    try:
+        allowed = len(os.sched_getaffinity(0))
+    except (OSError, AttributeError):
+        allowed = "?"
+    lines.append(f"CPU logic · Linux thấy {os.cpu_count() or '?'} · bot được dùng {allowed} luồng")
+    try:
+        lines.append("Tải trung bình 1 / 5 / 15 phút · " + " / ".join(f"{n:.2f}" for n in os.getloadavg()))
+    except (OSError, AttributeError):
+        pass
     try:
         a, idle_a = cpu()
         time.sleep(1)
@@ -53,7 +155,12 @@ def _vps_snapshot():
         lines.append(f"Máy đã chạy · {minutes // 1440} ngày {minutes // 60 % 24} giờ {minutes % 60} phút")
     except (OSError, ValueError, IndexError):
         pass
-    lines.append("Số liệu Linux có thể phản ánh máy chủ chung nếu bot chạy trong container.")
+    lines.append("**Hạn mức cgroup đọc được**")
+    try:
+        lines.extend(_vps_limits())
+    except (OSError, ValueError, RuntimeError):
+        lines.append("Không đọc được hạn mức.")
+    lines.append("Linux có thể hiển thị tài nguyên của máy chủ chung.")
     return "\n".join(lines)
 
 
@@ -128,7 +235,13 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
-        report = await loop.run_in_executor(None, _vps_snapshot)
+        snapshot, network = await asyncio.gather(
+            loop.run_in_executor(None, _vps_snapshot), _vps_network(), return_exceptions=True
+        )
+        report = snapshot if isinstance(snapshot, str) else "VPS v2 · Không đọc được tài nguyên"
+        report += "\n**HTTPS đi ra**\n"
+        report += "\n".join(network) if isinstance(network, list) else "Không kiểm tra được"
+        report += "\nChỉ kiểm tra trang chủ, chưa đo tải hay kết nối vào VPS."
         await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
 
     async def on_message(self, message: discord.Message):
