@@ -104,6 +104,101 @@ def _noel_query(action, data):
         return {'score':score, 'at':now}
 
 
+def _tls_preflight():
+    import errno
+    import ipaddress
+    import shutil
+    import socket
+    import ssl
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
+        source.connect(("1.1.1.1", 443))
+        ip = ipaddress.IPv4Address(source.getsockname()[0])
+    if not ip.is_global or ip.is_multicast:
+        return ["Chưa xác định được IPv4 công khai trực tiếp."], None, None
+    host = str(ip)
+    lines = [f"**Boom Việt • TLS v1** · {host}"]
+    ready = False
+    for port in (80, 443):
+        try:
+            # Check permission and availability without listening.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as test:
+                test.bind((host, port))
+            status = "Có quyền gắn cổng, đã nhả"
+            if port == 443:
+                ready = True
+        except PermissionError:
+            status = "Thiếu quyền gắn cổng"
+        except OSError as exc:
+            status = "Cổng đang được dùng" if exc.errno == errno.EADDRINUSE else "Không gắn được"
+        lines.append(f"TCP {port} · {status}")
+    found = [name for name in ("certbot", "caddy", "nginx") if shutil.which(name)]
+    lines.append("Có trong PATH · " + (", ".join(found) or "Chưa thấy Certbot, Caddy hay Nginx"))
+    context = None
+    for directory in (Path.home()/".boomviet-tls"/host, Path("/etc/letsencrypt/live")/host):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(directory/"fullchain.pem", directory/"privkey.pem", password=b"")
+            context = ctx
+            break
+        except (OSError, ValueError):
+            continue
+    if context is None:
+        lines.append("Chưa đọc được cặp chứng chỉ và khóa cho IP ở thư mục dự kiến.")
+    return lines, host, context if ready else None
+
+
+async def _tls_trial(bot):
+    import aiohttp
+    from aiohttp import web
+    if getattr(bot, "tls_trial", None):
+        return "Phiên thử HTTPS đang mở, chỉ có /health. Tự đóng sau tối đa 10 phút."
+    lines, host, context = await asyncio.to_thread(_tls_preflight)
+    if context is None or not getattr(bot, "noel_runner", None):
+        return "\n".join(lines + ["Chưa mở HTTPS. Chưa xác minh từ Internet."])
+
+    async def health(request):
+        try:
+            result = await asyncio.to_thread(_noel_query, "health", {})
+        except sqlite3.Error:
+            raise web.HTTPServiceUnavailable()
+        response = web.json_response(result, headers={"Cache-Control":"no-store", "Vary":"Origin"})
+        origin = request.headers.get("Origin")
+        if origin in {"https://abcdzxx.vercel.app", "https://minigame.boomviet.com"}:
+            response.headers["Access-Control-Allow-Origin"] = origin
+        return response
+
+    app = web.Application(client_max_size=1024)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+    await runner.setup()
+    try:
+        # Validate chain, expiry and IP SAN on loopback before binding externally.
+        local = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context)
+        await local.start()
+        port = runner.addresses[0][1]
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client:
+            async with client.get(f"https://127.0.0.1:{port}/health",
+                                  server_hostname=host, allow_redirects=False) as r:
+                if r.status != 200 or (await r.json()).get("service") != "bv-noel-trial":
+                    raise RuntimeError
+        await local.stop()
+        await web.TCPSite(runner, host, 443, ssl_context=context).start()
+    except Exception:
+        await runner.cleanup()
+        return "\n".join(lines + ["Không xác minh được TLS hoặc không khởi động được HTTPS."])
+
+    async def expire():
+        try:
+            await asyncio.sleep(600)
+        finally:
+            await runner.cleanup()
+            bot.tls_trial = None
+
+    bot.tls_trial = asyncio.create_task(expire())
+    return "\n".join(lines + [f"Đã mở https://{host}/health trong 10 phút. Cần thử từ Internet."])
+
+
 async def _direct_status(bot):
     import ipaddress
     import socket
@@ -440,6 +535,10 @@ class Bot(commands.Bot):
 
     async def close(self):
         try:
+            trial = getattr(self, "tls_trial", None)
+            if trial:
+                trial.cancel()
+                await asyncio.gather(trial, return_exceptions=True)
             if getattr(self, "noel_runner", None):
                 await self.noel_runner.cleanup()
                 self.noel_runner = None
@@ -504,7 +603,7 @@ class Bot(commands.Bot):
 
     async def _vps_dm(self, message):
         command = message.content.strip().split()
-        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"]):
+        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"], ["bv", "https"], ["bv", "tls"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -519,9 +618,9 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
-        if command[1] == "https":
+        if command[1] in ("https", "tls"):
             try:
-                report = await _direct_status(self)
+                report = await (_tls_trial(self) if command[1] == "tls" else _direct_status(self))
             except Exception:
                 report = "Chưa kiểm tra được HTTPS trên máy."
             await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
