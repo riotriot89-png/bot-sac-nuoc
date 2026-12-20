@@ -228,7 +228,7 @@ class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"
         bot = interaction.client
         bot.admin_generation = getattr(bot,"admin_generation",0)+1
         setattr(bot,"admin_session_"+self.role,("",0))
-        await interaction.followup.send("Đã lưu. Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/admin/",ephemeral=True)
+        await interaction.followup.send("Đã lưu. Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/adminbvv/",ephemeral=True)
 
 
 class _AdminSetup(discord.ui.View):
@@ -1093,7 +1093,7 @@ class Bot(commands.Bot):
                 self.admin_setup = _AdminSetup(owner_id)
                 await message.channel.send(f"Mã cấu hình (3 phút) · `{self.admin_setup.code}`\nChọn tài khoản cần đặt hoặc thay đổi. Mật khẩu hiển thị rõ khi nhập. Không gửi mật khẩu vào chat.",view=self.admin_setup,delete_after=180)
             else:
-                await message.channel.send("Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/admin/")
+                await message.channel.send("Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/adminbvv/")
             return
         if tunnel:
             try:
