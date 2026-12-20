@@ -64,16 +64,23 @@ def _manage(db, data, now):
         password, user = data.get("password"), data.get("user")
         if not isinstance(password,str) or not 8 <= len(password) <= 128 or not isinstance(user,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}",user):
             raise ValueError
-        role = data["_role"]
-        table = {"owner":"noel_auth","staff":"noel_staff"}[role]
-        stored = db.execute(f"SELECT user,salt,digest FROM {table}").fetchone()
-        if role=="staff" and op=="login" and not db.execute("SELECT 1 FROM noel_staff WHERE discord_id=?",(data["discord_id"],)).fetchone():
-            raise PermissionError
+        if op=="login":
+            matches = db.execute("""SELECT user,salt,digest,'owner' FROM noel_auth WHERE user=?
+                UNION ALL SELECT user,salt,digest,'staff' FROM noel_staff WHERE user=?""",(user,user)).fetchall()
+            stored = matches[0] if len(matches)==1 else None
+        else:
+            role = data["_role"]
+            table = {"owner":"noel_auth","staff":"noel_staff"}[role]
+            other = "noel_staff" if role=="owner" else "noel_auth"
+            if db.execute(f"SELECT 1 FROM {other} WHERE user=? COLLATE NOCASE",(user,)).fetchone():
+                raise ValueError
+            stored = None
         salt = stored[1] if op=="login" and stored else secrets.token_bytes(16)
         digest = hashlib.pbkdf2_hmac("sha256",password.encode(),salt,600000)
         if op=="login":
             if not stored or user!=stored[0] or not secrets.compare_digest(stored[2],digest):
                 raise PermissionError
+            return {"role":stored[3]}
         else:
             db.execute(f"DELETE FROM {table}")
             if role=="staff":
@@ -135,42 +142,48 @@ def _manage(db, data, now):
                 log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
 
 
-async def _admin_request(bot, data):
+async def _admin_request(bot, data, client):
     import secrets
     from aiohttp import web
     now = asyncio.get_running_loop().time()
-    login = data.get("op")=="login"
-    field = "admin_code_" if login else "admin_session_"
+    if data.get("op")=="login":
+        attempts = getattr(bot,"login_attempts",[])
+        attempts = [(t,ip) for t,ip in attempts if t>now-300]
+        if len(attempts)>=100 or sum(ip==client for _,ip in attempts)>=5:
+            raise web.HTTPTooManyRequests()
+        record = (now,client)
+        attempts.append(record)
+        bot.login_attempts = attempts
+        generation = getattr(bot,"admin_generation",0)
+        try:
+            result = await asyncio.to_thread(_noel_query,"admin",{
+                "op":"login","user":data.get("user"),"password":data.get("password")})
+        except (ValueError,PermissionError):
+            raise web.HTTPUnauthorized()
+        if generation != getattr(bot,"admin_generation",0):
+            raise web.HTTPUnauthorized()
+        if record in bot.login_attempts:
+            bot.login_attempts.remove(record)
+        session = secrets.token_urlsafe(32)
+        role = result["role"]
+        setattr(bot,"admin_session_"+role,(session,now+1800))
+        return {"token":session,"role":role}
     token = data.pop("token",None)
     if not isinstance(token,str) or not token.isascii():
         raise web.HTTPUnauthorized()
     for role in ("owner","staff"):
-        expected, expiry = getattr(bot,field+role,("",0))
+        expected, expiry = getattr(bot,"admin_session_"+role,("",0))
         if expected and now<expiry and secrets.compare_digest(expected,token):
             break
     else:
         raise web.HTTPUnauthorized()
-    data["_role"]=role
-    if login:
-        data["discord_id"]=getattr(bot,"staff_code_uid","")
-        setattr(bot,field+role,("",0))
-    elif data.get("op")=="configure":
-        raise web.HTTPForbidden()
-    elif data.get("op")=="logout":
-        setattr(bot,field+role,("",0))
+    if data.get("op")=="logout":
+        setattr(bot,"admin_session_"+role,("",0))
         return {}
-    try:
-        generation = getattr(bot,"admin_generation",0)
-        result = await asyncio.to_thread(_noel_query,"admin",data)
-    except PermissionError:
-        raise web.HTTPUnauthorized()
-    if login:
-        if generation != getattr(bot,"admin_generation",0):
-            raise web.HTTPUnauthorized()
-        session = secrets.token_urlsafe(32)
-        setattr(bot,"admin_session_"+role,(session,now+1800))
-        return {"token":session,"role":role}
-    return result
+    if data.get("op") not in ("view","settings","edit","reset","all"):
+        raise web.HTTPForbidden()
+    data["_role"]=role
+    return await asyncio.to_thread(_noel_query,"admin",data)
 
 
 class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"):
@@ -178,9 +191,12 @@ class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"
     password = discord.ui.TextInput(label="Mật khẩu mới (hiện rõ khi nhập)", min_length=8, max_length=128)
     repeat = discord.ui.TextInput(label="Nhập lại mật khẩu", min_length=8, max_length=128)
 
-    def __init__(self, owner, role="owner"):
+    confirm_code = discord.ui.TextInput(label="Mã cấu hình từ tin nhắn của bot",min_length=6,max_length=6)
+
+    def __init__(self, owner, setup, role="owner"):
         super().__init__(timeout=180)
         self.owner = owner
+        self.setup = setup
         self.role = role
         if role=="staff":
             self.username.default="bvstaff"
@@ -193,39 +209,47 @@ class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"
         app = interaction.client.application
         if not app or self.owner != (app.team.owner_id if app.team else app.owner.id):
             return
+        bot = interaction.client
+        if (getattr(bot,"admin_setup",None) is not self.setup or
+                asyncio.get_running_loop().time()>=self.setup.expires or
+                self.confirm_code.value!=self.setup.code):
+            return await interaction.response.send_message("Mã sai hoặc đã hết hạn. Nhắn bv admin setup để làm lại.",ephemeral=True)
         uid = self.staff_id.value.strip() if self.role=="staff" else str(self.owner)
         if not uid.isascii() or not uid.isdigit() or (self.role=="staff" and (str(int(uid))!=uid or int(uid)==self.owner)):
             return await interaction.response.send_message("ID Discord admin phụ không hợp lệ.",ephemeral=True)
         if self.password.value != self.repeat.value:
             return await interaction.response.send_message("Mật khẩu không khớp.",ephemeral=True)
+        bot.admin_setup = None
         await interaction.response.defer(ephemeral=True,thinking=True)
         try:
             await asyncio.to_thread(_noel_query,"admin",dict(op="configure",_role=self.role,discord_id=uid,user=self.username.value,password=self.password.value))
         except (sqlite3.Error, ValueError):
-            return await interaction.followup.send("Chưa lưu được. Tên dùng chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.",ephemeral=True)
+            return await interaction.followup.send("Chưa lưu được. Chọn tên khác tài khoản còn lại. Tên dùng chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.",ephemeral=True)
         bot = interaction.client
         bot.admin_generation = getattr(bot,"admin_generation",0)+1
-        for prefix in ("admin_session_","admin_code_"):
-            setattr(bot,prefix+self.role,("",0))
-        await interaction.followup.send("Đã lưu và thu hồi phiên cũ. Nhắn bv admin để lấy mã đăng nhập.",ephemeral=True)
+        setattr(bot,"admin_session_"+self.role,("",0))
+        await interaction.followup.send("Đã lưu. Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/admin/",ephemeral=True)
 
 
 class _AdminSetup(discord.ui.View):
     def __init__(self, owner):
+        import secrets
         super().__init__(timeout=180)
         self.owner = owner
+        self.code = f"{secrets.randbelow(1000000):06d}"
+        self.expires = asyncio.get_running_loop().time()+180
 
     @discord.ui.button(label="Chủ quản",style=discord.ButtonStyle.primary)
     async def configure(self, interaction, button):
         if interaction.guild_id is None and interaction.user.id==self.owner:
-            await interaction.response.send_modal(_AdminForm(self.owner))
+            await interaction.response.send_modal(_AdminForm(self.owner,self))
             self.stop()
 
 
     @discord.ui.button(label="Admin phụ",style=discord.ButtonStyle.secondary)
     async def staff(self, interaction, button):
         if interaction.guild_id is None and interaction.user.id==self.owner:
-            await interaction.response.send_modal(_AdminForm(self.owner,"staff"))
+            await interaction.response.send_modal(_AdminForm(self.owner,self,"staff"))
             self.stop()
 
 
@@ -718,7 +742,7 @@ async def _noel_start(bot, tunnel=False):
                     if type(data) is not dict:
                         raise ValueError
                 if action=="admin":
-                    result = await _admin_request(bot,data)
+                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local")
                 else:
                     result = await asyncio.to_thread(_noel_query, action, data)
                 return web.json_response(result, headers={'Cache-Control':'no-store'})
@@ -1066,14 +1090,10 @@ class Bot(commands.Bot):
             self._vps_next = loop.time() + 5
         if command[1]=="admin":
             if len(command)==3:
-                await message.channel.send("Chọn một trong hai tài khoản. Mỗi vai trò có một tài khoản, lưu mới sẽ thay tài khoản cùng vai trò và hủy phiên cũ. Dùng mật khẩu riêng, không gửi vào chat. Biểu mẫu Discord hiển thị rõ mật khẩu khi nhập.",view=_AdminSetup(owner_id))
+                self.admin_setup = _AdminSetup(owner_id)
+                await message.channel.send(f"Mã cấu hình (3 phút) · `{self.admin_setup.code}`\nChọn tài khoản cần đặt hoặc thay đổi. Mật khẩu hiển thị rõ khi nhập. Không gửi mật khẩu vào chat.",view=self.admin_setup,delete_after=180)
             else:
-                import secrets
-                code = secrets.token_urlsafe(16)
-                if role=="staff":
-                    self.staff_code_uid=str(message.author.id)
-                setattr(self,"admin_code_"+role,(code,loop.time()+180))
-                await message.channel.send(f"Mã một lần (3 phút) · `{code}`\nChỉ nhập tại https://abcdzxx.vercel.app/admin/ · Không chia sẻ mã.",delete_after=180)
+                await message.channel.send("Đăng nhập bằng tài khoản và mật khẩu tại https://abcdzxx.vercel.app/admin/")
             return
         if tunnel:
             try:
