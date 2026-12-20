@@ -25,6 +25,147 @@ def _noel_storage(version):
         return dict(db.execute("SELECT version, marker FROM readiness"))
 
 
+def _noel_score(seed, trail):
+    # Match game.js step(): one basket position per 50 ms.
+    if not isinstance(trail, list) or len(trail) != 1200:
+        raise ValueError
+    last = 360
+    for pos in trail:
+        if type(pos) is not int or not 40 <= pos <= 680 or abs(pos-last) > 15:
+            raise ValueError
+        last = pos
+    tick = score = 0
+    hits = []
+    while tick < 1200:
+        seed = (1664525 * seed + 1013904223) & 0xffffffff
+        x = 26 + seed % 669
+        seed = (1664525 * seed + 1013904223) & 0xffffffff
+        u = seed % 100
+        speed = 6 + tick // 200
+        hit = tick + (374 - 1) // speed
+        if hit < 1200 and abs(trail[hit] - x) <= 50:
+            hits.append((hit, tick, -50 if u < 18 else 100 if u < 23 else 50 if u < 40 else 10))
+        tick += max(7, 14 - tick // 160)
+    for _, _, value in sorted(hits):
+        score = max(0, score + value)
+    return score
+
+
+def _noel_query(action, data):
+    import re
+    import time
+    import secrets
+    now = int(time.time() * 1000)
+    with closing(sqlite3.connect(NOEL_DB, timeout=2)) as db, db:
+        if action == 'init':
+            db.execute("""CREATE TABLE IF NOT EXISTS rounds (
+                ticket TEXT PRIMARY KEY, player TEXT NOT NULL, seed INTEGER NOT NULL,
+                started INTEGER NOT NULL, score INTEGER, finished INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS pending ON rounds(started) WHERE finished IS NULL")
+            return
+        if action == 'health':
+            db.execute("SELECT 1 FROM rounds LIMIT 1")
+            return {'service':'bv-noel-trial', 'version':2}
+        if action == 'rank':
+            rows = db.execute("""WITH best AS (
+                SELECT player, score, finished, row_number() OVER (
+                PARTITION BY lower(player) ORDER BY score DESC, finished, rowid) AS rn
+                FROM rounds WHERE finished IS NOT NULL)
+                SELECT player, score FROM best WHERE rn=1 ORDER BY score DESC, finished, player LIMIT 100""")
+            return [{'id':p[:1]+'***'+(p[-1:] if len(p)>3 else ''), 'score':s} for p,s in rows]
+        if action == 'start':
+            player = data.get('id')
+            if not isinstance(player, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,24}', player):
+                raise ValueError
+            ticket, seed = secrets.token_urlsafe(32), secrets.randbits(32)
+            db.execute("DELETE FROM rounds WHERE finished IS NULL AND started < ?", (now-900000,))
+            if db.execute("SELECT count(*) FROM rounds WHERE finished IS NULL").fetchone()[0] >= 3000:
+                raise OverflowError
+            db.execute("INSERT INTO rounds(ticket,player,seed,started) VALUES(?,?,?,?)",
+                       (ticket, player, seed, now))
+            return {'seed':seed, 'ticket':ticket}
+        ticket = data.get('ticket')
+        if not isinstance(ticket, str) or len(ticket) != 43:
+            raise ValueError
+        row = db.execute("SELECT player,seed,started,finished FROM rounds WHERE ticket=?", (ticket,)).fetchone()
+        if not row:
+            raise ValueError
+        player, seed, started, finished = row
+        if action == 'history' and finished is not None:
+            # A self-entered ID is not proof of identity. Return only this receipt.
+            score = db.execute("SELECT score FROM rounds WHERE ticket=?", (ticket,)).fetchone()[0]
+            return {'score':score, 'at':finished}
+        if action != 'finish' or finished is not None or not 60000 <= now-started <= 900000:
+            raise ValueError
+        score = _noel_score(seed, data.get('trail'))
+        if db.execute("UPDATE rounds SET score=?,finished=? WHERE ticket=? AND finished IS NULL",
+                      (score,now,ticket)).rowcount != 1:
+            raise ValueError
+        return {'score':score, 'at':now}
+
+
+async def _noel_start(bot):
+    from aiohttp import web
+    await asyncio.to_thread(_noel_query, 'init', {})
+    app = web.Application(client_max_size=16384)
+    slots = asyncio.Semaphore(4)
+
+    async def handle(request):
+        action = request.path[1:]
+        try:
+            if slots.locked():
+                raise web.HTTPTooManyRequests()
+            async with slots:
+                data = {}
+                if request.method == 'POST':
+                    if request.content_type != 'application/json':
+                        raise web.HTTPUnsupportedMediaType()
+                    data = await asyncio.wait_for(request.json(), 5)
+                    if type(data) is not dict:
+                        raise ValueError
+                result = await asyncio.to_thread(_noel_query, action, data)
+                return web.json_response(result, headers={'Cache-Control':'no-store'})
+        except (ValueError, RecursionError, LookupError):
+            raise web.HTTPBadRequest()
+        except OverflowError:
+            raise web.HTTPTooManyRequests()
+        except (sqlite3.Error, asyncio.TimeoutError):
+            raise web.HTTPServiceUnavailable()
+
+    for action in ('health','rank'):
+        app.router.add_get('/'+action, handle)
+    for action in ('start','finish','history'):
+        app.router.add_post('/'+action, handle)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, '127.0.0.1', 8787).start()
+    except Exception:
+        await runner.cleanup()
+        raise
+    bot.noel_runner = runner
+
+
+async def _noel_status(bot):
+    import aiohttp
+    markers = getattr(bot, 'noel_markers', {})
+    if not markers:
+        return 'Minigame v2 · Lỗi mở SQLite riêng.'
+    persistence = ('Đã đọc được dấu từ bản trước.' if 1 in markers else
+                   'Chưa thấy dấu bản đầu. Có thể VPS đã bỏ qua bản đó.')
+    status = 'API nội bộ chưa chạy.'
+    if getattr(bot, 'noel_runner', None):
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as client:
+                async with client.get('http://127.0.0.1:8787/health', allow_redirects=False) as r:
+                    if r.status == 200 and (await r.json()).get('service') == 'bv-noel-trial':
+                        status = 'API nội bộ và bảng lượt chơi hoạt động.'
+        except Exception:
+            status = 'Không đọc được trạng thái API nội bộ.'
+    return (f"**Boom Việt • Minigame v2**\nSQLite · Mốc {markers[2]}\n{persistence}\n{status}"
+            "\nChỉ chạy thử trên 127.0.0.1:8787. Chưa kết nối HTTPS với web.")
+
+
 def _minigame_check():
     """Run only disposable local checks. Never touch live tables or listen publicly."""
     import shutil
@@ -229,6 +370,14 @@ class Bot(commands.Bot):
         self.role_jobs = set()
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
 
+    async def close(self):
+        try:
+            if getattr(self, "noel_runner", None):
+                await self.noel_runner.cleanup()
+                self.noel_runner = None
+        finally:
+            await super().close()
+
     async def setup_hook(self):
         with closing(sqlite3.connect(DATABASE)) as db:
             db.execute("""
@@ -243,9 +392,14 @@ class Bot(commands.Bot):
             db.commit()
 
         try:
-            self.noel_markers = await asyncio.to_thread(_noel_storage, 1)
+            self.noel_markers = await asyncio.to_thread(_noel_storage, 2)
         except Exception:
             self.noel_markers = {}
+        if self.noel_markers:
+            try:
+                await _noel_start(self)
+            except Exception:
+                self.noel_runner = None
         await self.load_extension("cogs.boomviet")
         await self.load_extension("cogs.khovatpham")
         await self.load_extension("cogs.ticket")
@@ -282,7 +436,7 @@ class Bot(commands.Bot):
 
     async def _vps_dm(self, message):
         command = message.content.strip().split()
-        if command not in (["bv", "vps"], ["bv", "check"]):
+        if command not in (["bv", "vps"], ["bv", "check"], ["bv", "api"]):
             return
         if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
             return
@@ -297,6 +451,9 @@ class Bot(commands.Bot):
         if message.author.id != owner_id:
             return
         self._vps_next = loop.time() + 5
+        if command[1] == "api":
+            await message.channel.send(await _noel_status(self), allowed_mentions=discord.AllowedMentions.none())
+            return
         if command[1] == "check":
             try:
                 report = await asyncio.wait_for(
