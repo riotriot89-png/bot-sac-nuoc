@@ -64,16 +64,23 @@ def _manage(db, data, now):
         password, user = data.get("password"), data.get("user")
         if not isinstance(password,str) or not 8 <= len(password) <= 128 or not isinstance(user,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}",user):
             raise ValueError
-        stored = db.execute("SELECT user,salt,digest FROM noel_auth").fetchone()
+        role = data["_role"]
+        table = {"owner":"noel_auth","staff":"noel_staff"}[role]
+        stored = db.execute(f"SELECT user,salt,digest FROM {table}").fetchone()
+        if role=="staff" and op=="login" and not db.execute("SELECT 1 FROM noel_staff WHERE discord_id=?",(data["discord_id"],)).fetchone():
+            raise PermissionError
         salt = stored[1] if op=="login" and stored else secrets.token_bytes(16)
         digest = hashlib.pbkdf2_hmac("sha256",password.encode(),salt,600000)
         if op=="login":
             if not stored or user!=stored[0] or not secrets.compare_digest(stored[2],digest):
                 raise PermissionError
         else:
-            db.execute("DELETE FROM noel_auth")
-            db.execute("INSERT INTO noel_auth VALUES (?,?,?)",(user,salt,digest))
-            db.execute("INSERT INTO noel_log VALUES (?,?)",(now,"Đổi tài khoản qua Discord"))
+            db.execute(f"DELETE FROM {table}")
+            if role=="staff":
+                db.execute("INSERT INTO noel_staff VALUES (?,?,?,?)",(user,salt,digest,data["discord_id"]))
+            else:
+                db.execute("INSERT INTO noel_auth VALUES (?,?,?)",(user,salt,digest))
+            db.execute("INSERT INTO noel_log VALUES (?,?)",(now,"Đổi tài khoản qua Discord · "+role))
         return {}
     if op == "settings":
         values = [data.get("start"), data.get("end")]
@@ -116,7 +123,7 @@ def _manage(db, data, now):
     elif op != "view":
         raise ValueError
     if op != "view":
-        db.execute("INSERT INTO noel_log VALUES (?,?)",(now,note))
+        db.execute("INSERT INTO noel_log VALUES (?,?)",(now, data["_role"]+" · "+note))
     query = data.get("filter","")
     page = data.get("page",0)
     if not isinstance(query,str) or len(query)>24 or type(page) is not int or not 0<=page<=1000000:
@@ -133,18 +140,24 @@ async def _admin_request(bot, data):
     from aiohttp import web
     now = asyncio.get_running_loop().time()
     login = data.get("op")=="login"
-    field = "admin_code" if login else "admin_session"
-    expected, expiry = getattr(bot,field,("",0))
+    field = "admin_code_" if login else "admin_session_"
     token = data.pop("token",None)
-    if (not expected or now>=expiry or not isinstance(token,str) or not token.isascii()
-            or not secrets.compare_digest(expected,token)):
+    if not isinstance(token,str) or not token.isascii():
         raise web.HTTPUnauthorized()
+    for role in ("owner","staff"):
+        expected, expiry = getattr(bot,field+role,("",0))
+        if expected and now<expiry and secrets.compare_digest(expected,token):
+            break
+    else:
+        raise web.HTTPUnauthorized()
+    data["_role"]=role
     if login:
-        bot.admin_code = ("",0)
+        data["discord_id"]=getattr(bot,"staff_code_uid","")
+        setattr(bot,field+role,("",0))
     elif data.get("op")=="configure":
         raise web.HTTPForbidden()
     elif data.get("op")=="logout":
-        bot.admin_session = ("",0)
+        setattr(bot,field+role,("",0))
         return {}
     try:
         generation = getattr(bot,"admin_generation",0)
@@ -155,8 +168,8 @@ async def _admin_request(bot, data):
         if generation != getattr(bot,"admin_generation",0):
             raise web.HTTPUnauthorized()
         session = secrets.token_urlsafe(32)
-        bot.admin_session = (session,now+1800)
-        return {"token":session}
+        setattr(bot,"admin_session_"+role,(session,now+1800))
+        return {"token":session,"role":role}
     return result
 
 
@@ -165,9 +178,14 @@ class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"
     password = discord.ui.TextInput(label="Mật khẩu mới (hiện rõ khi nhập)", min_length=8, max_length=128)
     repeat = discord.ui.TextInput(label="Nhập lại mật khẩu", min_length=8, max_length=128)
 
-    def __init__(self, owner):
+    def __init__(self, owner, role="owner"):
         super().__init__(timeout=180)
         self.owner = owner
+        self.role = role
+        if role=="staff":
+            self.username.default="bvstaff"
+            self.staff_id=discord.ui.TextInput(label="ID Discord của admin phụ",min_length=15,max_length=20)
+            self.add_item(self.staff_id)
 
     async def on_submit(self, interaction):
         if interaction.guild_id is not None or interaction.user.id != self.owner:
@@ -175,16 +193,20 @@ class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"
         app = interaction.client.application
         if not app or self.owner != (app.team.owner_id if app.team else app.owner.id):
             return
+        uid = self.staff_id.value.strip() if self.role=="staff" else str(self.owner)
+        if not uid.isascii() or not uid.isdigit() or (self.role=="staff" and (str(int(uid))!=uid or int(uid)==self.owner)):
+            return await interaction.response.send_message("ID Discord admin phụ không hợp lệ.",ephemeral=True)
         if self.password.value != self.repeat.value:
             return await interaction.response.send_message("Mật khẩu không khớp.",ephemeral=True)
         await interaction.response.defer(ephemeral=True,thinking=True)
         try:
-            await asyncio.to_thread(_noel_query,"admin",dict(op="configure",user=self.username.value,password=self.password.value))
+            await asyncio.to_thread(_noel_query,"admin",dict(op="configure",_role=self.role,discord_id=uid,user=self.username.value,password=self.password.value))
         except (sqlite3.Error, ValueError):
             return await interaction.followup.send("Chưa lưu được. Tên dùng chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.",ephemeral=True)
         bot = interaction.client
         bot.admin_generation = getattr(bot,"admin_generation",0)+1
-        bot.admin_session = bot.admin_code = ("",0)
+        for prefix in ("admin_session_","admin_code_"):
+            setattr(bot,prefix+self.role,("",0))
         await interaction.followup.send("Đã lưu và thu hồi phiên cũ. Nhắn bv admin để lấy mã đăng nhập.",ephemeral=True)
 
 
@@ -193,11 +215,26 @@ class _AdminSetup(discord.ui.View):
         super().__init__(timeout=180)
         self.owner = owner
 
-    @discord.ui.button(label="Đặt hoặc đổi tài khoản",style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Chủ quản",style=discord.ButtonStyle.primary)
     async def configure(self, interaction, button):
         if interaction.guild_id is None and interaction.user.id==self.owner:
             await interaction.response.send_modal(_AdminForm(self.owner))
             self.stop()
+
+
+    @discord.ui.button(label="Admin phụ",style=discord.ButtonStyle.secondary)
+    async def staff(self, interaction, button):
+        if interaction.guild_id is None and interaction.user.id==self.owner:
+            await interaction.response.send_modal(_AdminForm(self.owner,"staff"))
+            self.stop()
+
+
+def _is_staff(uid):
+    try:
+        with closing(sqlite3.connect(NOEL_DB, timeout=2)) as db:
+            return bool(db.execute("SELECT 1 FROM noel_staff WHERE discord_id=?",(str(uid),)).fetchone())
+    except sqlite3.Error:
+        return False
 
 
 def _noel_query(action, data):
@@ -211,6 +248,7 @@ def _noel_query(action, data):
                 ticket TEXT PRIMARY KEY, player TEXT NOT NULL, seed INTEGER NOT NULL,
                 started INTEGER NOT NULL, score INTEGER, finished INTEGER, archived INTEGER NOT NULL DEFAULT 0)""")
             db.execute("CREATE INDEX IF NOT EXISTS official_pending ON official(started) WHERE finished IS NULL")
+            db.execute("CREATE TABLE IF NOT EXISTS noel_staff(user TEXT,salt BLOB,digest BLOB,discord_id TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_auth(user TEXT,salt BLOB,digest BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_event(enabled INTEGER,start INTEGER,end INTEGER,a INTEGER,b INTEGER,c INTEGER)")
             db.execute("INSERT INTO noel_event SELECT 0,0,0,50,30,10 WHERE NOT EXISTS (SELECT 1 FROM noel_event)")
@@ -1017,16 +1055,24 @@ class Bot(commands.Bot):
         if app is None:
             return
         owner_id = app.team.owner_id if app.team else app.owner.id
-        if message.author.id != owner_id:
-            return
-        self._vps_next = loop.time() + 5
+        role = "owner" if message.author.id==owner_id else "staff"
+        if role=="staff":
+            if command!=["bv","admin"] or not await asyncio.to_thread(_is_staff,message.author.id):
+                return
+            if loop.time()<getattr(self,"_staff_next",0):
+                return
+            self._staff_next=loop.time()+5
+        else:
+            self._vps_next = loop.time() + 5
         if command[1]=="admin":
             if len(command)==3:
-                await message.channel.send("Đổi tài khoản sẽ hủy phiên quản trị cũ. Dùng mật khẩu riêng, không gửi vào chat. Biểu mẫu Discord hiển thị rõ mật khẩu khi nhập.",view=_AdminSetup(owner_id))
+                await message.channel.send("Chọn một trong hai tài khoản. Mỗi vai trò có một tài khoản, lưu mới sẽ thay tài khoản cùng vai trò và hủy phiên cũ. Dùng mật khẩu riêng, không gửi vào chat. Biểu mẫu Discord hiển thị rõ mật khẩu khi nhập.",view=_AdminSetup(owner_id))
             else:
                 import secrets
                 code = secrets.token_urlsafe(16)
-                self.admin_code = (code,loop.time()+180)
+                if role=="staff":
+                    self.staff_code_uid=str(message.author.id)
+                setattr(self,"admin_code_"+role,(code,loop.time()+180))
                 await message.channel.send(f"Mã một lần (3 phút) · `{code}`\nChỉ nhập tại https://abcdzxx.vercel.app/admin/ · Không chia sẻ mã.",delete_after=180)
             return
         if tunnel:
