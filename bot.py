@@ -13,6 +13,50 @@ from discord.ext import commands
 DATABASE = Path.home() / "autoreplies.sqlite3"
 
 
+# Private, read-only Linux diagnostics. No user input is passed to the OS.
+def _vps_snapshot():
+    import shutil
+    import time
+
+    def cpu():
+        fields = Path("/proc/stat").read_text().splitlines()[0].split()
+        ticks = list(map(int, fields[1:9]))
+        return sum(ticks), sum(ticks[3:5])
+
+    def size(n):
+        return f"{n / (1024 ** 3):.2f} GiB"
+
+    lines = ["**Boom Việt • Trạng thái VPS**"]
+    try:
+        a, idle_a = cpu()
+        time.sleep(1)
+        b, idle_b = cpu()
+        usage = 100 * (1 - (idle_b - idle_a) / (b - a))
+        lines.append(f"CPU (1 giây) · {min(100, max(0, usage)):.1f}%")
+    except (OSError, ValueError, IndexError, ZeroDivisionError):
+        lines.append("CPU · Không đọc được")
+    try:
+        mem = {line.split(':')[0]: int(line.split()[1]) * 1024
+               for line in Path("/proc/meminfo").read_text().splitlines()
+               if line.startswith(("MemTotal:", "MemAvailable:"))}
+        total, free = mem["MemTotal"], mem["MemAvailable"]
+        lines.append(f"RAM · {size(total - free)} / {size(total)} · khả dụng {size(free)}")
+    except (OSError, ValueError, IndexError, KeyError):
+        lines.append("RAM · Không đọc được")
+    try:
+        disk = shutil.disk_usage(".")
+        lines.append(f"Ổ chứa bot · {size(disk.used)} / {size(disk.total)} · trống {size(disk.free)}")
+    except OSError:
+        lines.append("Ổ chứa bot · Không đọc được")
+    try:
+        minutes = int(float(Path("/proc/uptime").read_text().split()[0])) // 60
+        lines.append(f"Máy đã chạy · {minutes // 1440} ngày {minutes // 60 % 24} giờ {minutes % 60} phút")
+    except (OSError, ValueError, IndexError):
+        pass
+    lines.append("Số liệu Linux có thể phản ánh máy chủ chung nếu bot chạy trong container.")
+    return "\n".join(lines)
+
+
 class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -68,8 +112,30 @@ class Bot(commands.Bot):
             except discord.HTTPException as exc:
                 print(f"Auto role {member.id}: {exc}", flush=True)
 
+    async def _vps_dm(self, message):
+        if message.content.strip().split() != ["bv", "vps"]:
+            return
+        if message.webhook_id is not None or not isinstance(message.channel, discord.DMChannel):
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() < getattr(self, "_vps_next", 0):
+            return
+        # Use the actual application owner, not a guild admin or all team developers.
+        app = self.application
+        if app is None:
+            return
+        owner_id = app.team.owner_id if app.team else app.owner.id
+        if message.author.id != owner_id:
+            return
+        self._vps_next = loop.time() + 5
+        report = await loop.run_in_executor(None, _vps_snapshot)
+        await message.channel.send(report, allowed_mentions=discord.AllowedMentions.none())
+
     async def on_message(self, message: discord.Message):
-        if message.guild is None or message.author.bot:
+        if message.author.bot:
+            return
+        if message.guild is None:
+            await self._vps_dm(message)
             return
 
         keyword = message.content.strip().casefold()
