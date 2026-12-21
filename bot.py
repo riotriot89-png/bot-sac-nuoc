@@ -282,9 +282,9 @@ def _memory_board(db, ticket, level, points, now):
     rng = secrets.SystemRandom()
     deck = rng.sample(pool, pairs) * 2
     rng.shuffle(deck)
-    preview = max(0, 2250 - level * 180)
-    seconds = max(9, pairs * 3 - max(0, level - 5))
-    lives = max(1, 5 - (level - 1) // 3)
+    preview = 0
+    seconds = max(32, pairs * 5 + 10 - max(0, level - 7) * 2)
+    lives = max(8, pairs * 2 - max(0, level - 7) // 2)
     db.execute("""INSERT OR REPLACE INTO rounds
         (ticket,level,deck,issued,points,preview,seconds,lives) VALUES(?,?,?,?,?,?,?,?)""",
         (ticket,level,bytes(deck),now,points,preview,seconds,lives))
@@ -330,13 +330,17 @@ def _memory_finish(db, data, ticket, now):
     elapsed = moves[-1][2] if moves else 0
     if now-issued < preview+elapsed-150 or now-issued > preview+seconds*1000+30000:
         raise ValueError
+    bonus = 0
+    if won:
+        # Allow for transit, but never credit more time than the last reported pair.
+        used = max(elapsed, now - issued - 1500)
+        bonus = max(0, seconds * 1000 - used) // 1000 * 10
+        score += bonus
     if won and not data.get("stop"):
-        score += lives*10
         result = _memory_board(db,ticket,level+1,score,now)
+        result["bonus"] = bonus
         db.execute("UPDATE rounds SET previous=? WHERE ticket=?",(json.dumps(result),ticket))
         return result
-    if won:
-        score += lives*10
     db.execute("UPDATE official SET score=?,finished=? WHERE ticket=? AND finished IS NULL",
                (score,now,ticket))
     return dict(done=True,score=score,at=now)
