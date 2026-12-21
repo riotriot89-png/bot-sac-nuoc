@@ -57,7 +57,7 @@ def _event(db, now):
                 open=bool(enabled and start <= now and (not end or now < end)))
 
 
-def _manage(db, data, now):
+def _manage(db, data, now, memory=False):
     op = data.get("op")
     if op in ("login","configure"):
         import secrets, hashlib, re
@@ -120,7 +120,7 @@ def _manage(db, data, now):
                 note = f"Đặt lại {player} ({count})"
             else:
                 rid, old, new = (data.get(k) for k in ("rid","old","score"))
-                if any(type(n) is not int or not 0<=n<=2147483647 for n in (rid,old,new)) or new>100000:
+                if any(type(n) is not int or not 0<=n<=2147483647 for n in (rid,old,new)) or (not memory and new>100000):
                     raise ValueError
                 if db.execute("UPDATE official SET score=? WHERE rowid=? AND player=? AND score=? AND archived=0",
                               (new,rid,player,old)).rowcount!=1:
@@ -148,7 +148,7 @@ def _manage(db, data, now):
                 log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
 
 
-async def _admin_request(bot, data, client):
+async def _admin_request(bot, data, client, memory=False):
     import secrets
     from aiohttp import web
     now = asyncio.get_running_loop().time()
@@ -189,7 +189,7 @@ async def _admin_request(bot, data, client):
     if data.get("op") not in ("view","settings","edit","reset","all"):
         raise web.HTTPForbidden()
     data["_role"]=role
-    return await asyncio.to_thread(_noel_query,"admin",data)
+    return await asyncio.to_thread(_noel_query,"admin",data,memory)
 
 
 class _AdminForm(discord.ui.Modal, title="Tài khoản quản trị Boom Việt"):
@@ -271,12 +271,83 @@ def _vn_day(now):
     return (now + 25200000) // 86400000 * 86400000 - 25200000
 
 
-def _noel_query(action, data):
+MEMORY_DB = DATABASE.with_name("boomviet_memory.sqlite3")
+
+
+def _memory_board(db, ticket, level, points, now):
+    import secrets
+    # Each round is issued by the server. No client-supplied score or stage settings.
+    pairs = min(12, 5 + level)
+    pool = list(range(12))
+    rng = secrets.SystemRandom()
+    deck = rng.sample(pool, pairs) * 2
+    rng.shuffle(deck)
+    preview = max(0, 2250 - level * 180)
+    seconds = max(9, pairs * 3 - max(0, level - 5))
+    lives = max(1, 5 - (level - 1) // 3)
+    db.execute("""INSERT OR REPLACE INTO rounds
+        (ticket,level,deck,issued,points,preview,seconds,lives) VALUES(?,?,?,?,?,?,?,?)""",
+        (ticket,level,bytes(deck),now,points,preview,seconds,lives))
+    return dict(level=level,deck=deck,preview=preview,seconds=seconds,lives=lives,score=points)
+
+
+def _memory_finish(db, data, ticket, now):
+    import json
+    row = db.execute("""SELECT r.level,r.deck,r.issued,r.points,r.preview,r.seconds,r.lives,
+        r.previous,o.finished,o.score FROM rounds r JOIN official o USING(ticket)
+        WHERE r.ticket=? AND o.archived=0""",(ticket,)).fetchone()
+    if not row:
+        raise ValueError
+    level,deck,issued,score,preview,seconds,lives,previous,finished,final = row
+    if finished is not None:
+        return dict(done=True,score=final,at=finished)
+    if type(data.get("level")) is not int:
+        raise ValueError
+    if data["level"] == level-1 and previous:
+        return json.loads(previous)
+    if data['level'] != level or now-issued > 120000:
+        raise ValueError
+    moves = data.get("moves")
+    if type(data.get("stop",False)) is not bool or not isinstance(moves,list) or len(moves)>len(deck)//2+lives:
+        raise ValueError
+    matched = set()
+    last = -1
+    for move in moves:
+        if not isinstance(move,list) or len(move)!=3 or any(type(i) is not int for i in move):
+            raise ValueError
+        a,b,t = move
+        if (not lives or not 0<=a<len(deck) or not 0<=b<len(deck) or a==b or
+                a in matched or b in matched or not last<=t<seconds*1000):
+            raise ValueError
+        if deck[a]==deck[b]:
+            matched.update((a,b))
+            score += 100
+            last = t
+        else:
+            lives -= 1
+            last = t + 450
+    won = len(matched)==len(deck)
+    elapsed = moves[-1][2] if moves else 0
+    if now-issued < preview+elapsed-150 or now-issued > preview+seconds*1000+30000:
+        raise ValueError
+    if won and not data.get("stop"):
+        score += lives*10
+        result = _memory_board(db,ticket,level+1,score,now)
+        db.execute("UPDATE rounds SET previous=? WHERE ticket=?",(json.dumps(result),ticket))
+        return result
+    if won:
+        score += lives*10
+    db.execute("UPDATE official SET score=?,finished=? WHERE ticket=? AND finished IS NULL",
+               (score,now,ticket))
+    return dict(done=True,score=score,at=now)
+
+
+def _noel_query(action, data, memory=False):
     import re
     import time
     import secrets
     now = int(time.time() * 1000)
-    with closing(sqlite3.connect(NOEL_DB, timeout=2)) as db, db:
+    with closing(sqlite3.connect(MEMORY_DB if memory else NOEL_DB, timeout=2)) as db, db:
         if action == 'init':
             db.execute("""CREATE TABLE IF NOT EXISTS official (
                 ticket TEXT PRIMARY KEY, player TEXT NOT NULL, seed INTEGER NOT NULL,
@@ -292,12 +363,16 @@ def _noel_query(action, data):
             db.execute("CREATE TABLE IF NOT EXISTS noel_staff(user TEXT,salt BLOB,digest BLOB,discord_id TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_auth(user TEXT,salt BLOB,digest BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_event(enabled INTEGER,start INTEGER,end INTEGER,a INTEGER,b INTEGER,c INTEGER)")
-            db.execute("INSERT INTO noel_event SELECT 0,0,0,50,30,10 WHERE NOT EXISTS (SELECT 1 FROM noel_event)")
+            if memory:
+                db.execute("""CREATE TABLE IF NOT EXISTS rounds(ticket TEXT PRIMARY KEY,level INTEGER,
+                    deck BLOB,issued INTEGER,points INTEGER,preview INTEGER,seconds INTEGER,lives INTEGER,previous TEXT)""")
+            db.execute("INSERT INTO noel_event SELECT 0,0,0,?,?,? WHERE NOT EXISTS (SELECT 1 FROM noel_event)",
+                       (0,0,0) if memory else (50,30,10))
             db.execute("CREATE TABLE IF NOT EXISTS noel_log(at INTEGER,note TEXT)")
             return
         if action == 'admin':
             db.execute("BEGIN IMMEDIATE")
-            return _manage(db,data,now)
+            return _manage(db,data,now,memory)
         if action == 'event':
             return _event(db,now)
         if action == 'health':
@@ -313,7 +388,7 @@ def _noel_query(action, data):
         if action == 'start':
             db.execute("BEGIN IMMEDIATE")
             event = _event(db,now)
-            if not event["open"] or (event["end"] and now+60000>=event["end"]):
+            if not event["open"] or (not memory and event["end"] and now+60000>=event["end"]):
                 raise ValueError
             player = data.get('id')
             if not isinstance(player, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,24}', player):
@@ -325,7 +400,13 @@ def _noel_query(action, data):
                 return {"limit":"browser"}
             now = int(time.time()*1000)
             day = _vn_day(now)
-            db.execute("DELETE FROM official WHERE finished IS NULL AND started < ?", (min(day,now-900000),))
+            if memory:
+                db.execute("DELETE FROM rounds WHERE issued<?",(now-120000,))
+                db.execute("""UPDATE official SET archived=1 WHERE finished IS NULL AND archived=0
+                    AND NOT EXISTS (SELECT 1 FROM rounds r WHERE r.ticket=official.ticket)""")
+                db.execute("DELETE FROM official WHERE finished IS NULL AND archived=1 AND started<?",(day,))
+            else:
+                db.execute("DELETE FROM official WHERE finished IS NULL AND started < ?", (min(day,now-900000),))
             db.execute("DELETE FROM noel_sources WHERE day<?",(day,))
             db.execute("DELETE FROM noel_daily_key WHERE day<?",(day,))
             db.execute("INSERT OR IGNORE INTO noel_daily_key VALUES (?,?)",(day,secrets.token_bytes(32)))
@@ -342,6 +423,11 @@ def _noel_query(action, data):
                 return {"limit":"ids"}
             active = db.execute("""SELECT started FROM official WHERE player=? COLLATE NOCASE
                 AND archived=0 AND finished IS NULL AND started>=? LIMIT 1""",(player,now-900000)).fetchone()
+            if memory:
+                active = db.execute("""SELECT issued FROM rounds JOIN official USING(ticket)
+                    WHERE player=? COLLATE NOCASE AND archived=0 AND finished IS NULL LIMIT 1""",(player,)).fetchone()
+                if active:
+                    return {"limit":"active","seconds":max(1,(active[0]+121000-now)//1000)}
             if active:
                 return {"limit":"active","seconds":max(1,(active[0]+901000-now)//1000)}
             used = db.execute("SELECT count(*) FROM official WHERE player=? COLLATE NOCASE AND started>=?",(player,day)).fetchone()[0]
@@ -352,6 +438,8 @@ def _noel_query(action, data):
             db.execute("INSERT INTO official(ticket,player,seed,started) VALUES(?,?,?,?)",
                        (ticket, player, seed, now))
             db.execute("INSERT INTO noel_sources VALUES (?,?,?,?,?)",(ticket,day,browser,player.lower(),network))
+            if memory:
+                return dict(_memory_board(db,ticket,1,0,now),ticket=ticket,remaining=4-used)
             return {'seed':seed, 'ticket':ticket, 'remaining':4-used}
         ticket = data.get('ticket')
         if not isinstance(ticket, str) or len(ticket) != 43:
@@ -361,6 +449,10 @@ def _noel_query(action, data):
             return {"ok":True}
         if action == "finish":
             db.execute("BEGIN IMMEDIATE")
+            if memory:
+                if not _event(db,now)["open"]:
+                    raise ValueError
+                return _memory_finish(db,data,ticket,now)
             if not _event(db,now)["open"]:
                 raise ValueError
         row = db.execute("SELECT player,seed,started,finished FROM official WHERE archived=0 AND ticket=?", (ticket,)).fetchone()
@@ -736,6 +828,7 @@ async def _cf_command(bot, action):
 async def _noel_start(bot, tunnel=False):
     from aiohttp import web
     await asyncio.to_thread(_noel_query, 'init', {})
+    await asyncio.to_thread(_noel_query, 'init', {}, True)
     @web.middleware
     async def browser_origin(request, handler):
         origin = request.headers.get("Origin")
@@ -745,7 +838,7 @@ async def _noel_start(bot, tunnel=False):
             raise web.HTTPForbidden()
         if request.method == "OPTIONS":
             method = {"event":"GET", "admin":"POST", "health": "GET", "rank": "GET", "start": "POST",
-                      "abandon":"POST", "finish": "POST", "history": "POST"}.get(request.path[1:])
+                      "abandon":"POST", "finish": "POST", "history": "POST"}.get(request.path.rsplit('/',1)[-1])
             if not method or request.headers.get("Access-Control-Request-Method") != method:
                 raise web.HTTPForbidden()
             response = web.Response(status=204, headers={
@@ -779,10 +872,11 @@ async def _noel_start(bot, tunnel=False):
                 budgets.clear()
                 budgets[None] = minute
             key = (request.headers.get("CF-Connecting-IP", "unknown"), request.path)
-            if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path == "/start" else 90):
+            if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path.endswith("/start") else 90):
                 raise web.HTTPTooManyRequests()
             budgets[key] = budgets.get(key, 0) + 1
-        action = request.path[1:]
+        memory = request.path.startswith("/memory/")
+        action = request.path.rsplit("/",1)[-1]
         try:
             if slots.locked():
                 raise web.HTTPTooManyRequests()
@@ -795,11 +889,11 @@ async def _noel_start(bot, tunnel=False):
                     if type(data) is not dict:
                         raise ValueError
                 if action=="admin":
-                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local")
+                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local",memory)
                 else:
                     if action=="start":
                         data["_client"] = request.headers.get("CF-Connecting-IP","") if tunnel else ""
-                    result = await asyncio.to_thread(_noel_query, action, data)
+                    result = await asyncio.to_thread(_noel_query, action, data, memory)
                     if action=="start" and "limit" in result:
                         return web.json_response(result,status=409,headers={"Cache-Control":"no-store"})
                 return web.json_response(result, headers={'Cache-Control':'no-store'})
@@ -814,6 +908,10 @@ async def _noel_start(bot, tunnel=False):
         app.router.add_get('/'+action, handle)
     for action in ('start','finish','history','admin','abandon'):
         app.router.add_post('/'+action, handle)
+    for action in ('rank','event'):
+        app.router.add_get('/memory/'+action, handle)
+    for action in ('start','finish','history','admin','abandon'):
+        app.router.add_post('/memory/'+action, handle)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
