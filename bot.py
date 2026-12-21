@@ -233,7 +233,11 @@ def _lei_query(action,data):
             if type(page)!=int or not 0<=page<=10000000: raise ValueError
             out['offset']=page
             out['adminAnswer']=answer
-            out['entries']=db.execute("SELECT player,printf('%03d',guess),at FROM guesses WHERE rid=? ORDER BY seq LIMIT 50 OFFSET ?",(rid,page)).fetchall()
+            term=data.get('search','')
+            if not isinstance(term,str) or len(term)>24: raise ValueError
+            term=term.strip().lower()
+            out['matches']=db.execute("SELECT count(*) FROM guesses WHERE rid=? AND instr(lower(player),?)>0",(rid,term)).fetchone()[0]
+            out['entries']=db.execute("SELECT player,printf('%03d',guess),at FROM guesses WHERE rid=? AND instr(lower(player),?)>0 ORDER BY (lower(player)=?) DESC, seq LIMIT 50 OFFSET ?",(rid,term,term,page)).fetchall()
         return out
 
 
