@@ -27,6 +27,25 @@ def discard(rid):
         path.unlink(missing_ok=True)
 
 
+from functools import lru_cache
+from threading import Lock
+
+board_lock=Lock()
+@lru_cache(maxsize=8)
+def leader_numbers(draw_json,seconds):
+    # Quantize the public standings to four updates/second, including replay.
+    field=json.loads(draw_json)
+    n=len(field)
+    result=set()
+    for tick in range(seconds*4+1):
+        t=tick/(seconds*4)
+        ranks=[]
+        for k,row in enumerate(field):
+            x,done=position(row,k,n,t)
+            ranks.append((0,k,row[0]) if done else (1,-x,row[0]))
+        result.update(p[2] for p in sorted(ranks,key=lambda p:p[:2])[:10])
+    return result
+
 def query(action,data):
     now=int(time.time()*1000)
     with closing(sqlite3.connect(DB,timeout=4)) as db, db:
@@ -108,6 +127,10 @@ def query(action,data):
         r.update(now=now,latest=latest,count=n,open=opened,finished=finished,prizes=json.loads(r['prizes']))
         if action=='event':
             r['field']=draw if due() else roster()
+            if due() and draw:
+                with board_lock:
+                    public=leader_numbers(json.dumps(draw),r['duration'])
+                r['leaders']={i:name for i,name in db.execute('SELECT num,player FROM ducks WHERE race=?',(rid,)) if i in public}
         if action=='admin':
             r['winners']=[]
             if finished:
@@ -224,7 +247,8 @@ def position(row,k,n,t):
     return x,False
 
 
-def render(path,field,duration,rid):
+def render(path,field,duration,rid,names=None):
+    names=names or {}
     from PIL import Image,ImageDraw,ImageFont
     try:
         from imageio_ffmpeg import get_ffmpeg_exe
@@ -256,48 +280,43 @@ def render(path,field,duration,rid):
             d=ImageDraw.Draw(screen)
             for y in range(100,500,10):
                 for j in range(2):
-                    d.rectangle((850+j*10,y,859+j*10,y+9),'white' if (y//10+j)%2 else '#222849')
+                    d.rectangle((646+j*10,y,655+j*10,y+9),'white' if (y//10+j)%2 else '#222849')
             flock=[]
             for k,row in enumerate(field):
                 x,done=position(row,k,n,t)
                 y=121+((row[0]*.61803399)%1)*354+math.sin(row[0]+t*55)*4
                 flock.append((x,-k,int(y),row))
             flock.sort()
-            top=sorted(flock,key=lambda a:(a[0]<850,-a[1] if a[0]>=850 else -a[0]))[:5]
             ordered=sorted(flock,key=lambda a:(a[0]<850,-a[1] if a[0]>=850 else -a[0]))
-            top=ordered[:5]
+            if frame==0 or (frame*4)//fps!=((frame-1)*4)//fps:
+                sample=(frame*4//fps)/(4*duration)
+                def key(k):
+                    x,done=position(field[k],k,n,sample)
+                    return (0,k) if done else (1,-x)
+                top=[field[k] for k in sorted(range(n),key=key)[:10]]
             d.text((15,15),'ĐUA VỊT  #'+str(rid),font=big,fill='#ffffff')
-            colors=['#ffcf43','#cee7ff','#ffaf70','#8eeecb','#d4bbff']
-            for rank,p in enumerate(top):
-                left=185+rank*155
-                d.rounded_rectangle((left,8,left+142,47),9,colors[rank])
-                d.text((left+10,16),'%d    #%03d'%(rank+1,p[3][0]),font=small,fill='#0b274c')
             d.rectangle((0,55,int(960*t),59),'#ffd334')
-            rows=max(1,math.ceil(math.sqrt(max(1,n-5)*.68)))
-            cols=max(1,math.ceil((n-5)/rows))
-            for rank,(_,_,_,row) in enumerate(ordered[5:]):
-                x=535-475*(rank//rows+.5)/cols
-                y=106+385*((rank%rows)+.5)/rows
+            colors=['#ffcf43','#cee7ff','#ffaf70','#8eeecb','#d4bbff']
+            for x,k,y,row in sorted(ordered[5:],key=lambda v:v[2]):
                 sprite=sprites[row[1]]
-                screen.paste(sprite,(int(x)-size//2,int(y)-size//2),sprite)
-            for rank,(raw,_,_,row) in enumerate(top):
-                y=145+rank*76
-                x=int(666+rank*(-11)+t*176) if raw<850 else 890
-                if raw<850:x=min(823,x)
-                d.line((548,y+37,944,y+37),'#8bdee8',1)
-                d.rounded_rectangle((x-76,y-16,x-25,y+16),7,colors[rank])
-                d.text((x-69,y-12),'%03d'%row[0],font=small,fill='#0b274c')
+                screen.paste(sprite,(int(x*.76)-size//2,y-size//2),sprite)
+            for rank,(raw,_,y,row) in enumerate(ordered[:5]):
                 spr=leaders[row[1]]
-                screen.paste(spr,(x-22,y-23),spr)
+                screen.paste(spr,(int(raw*.76)-22,y-23),spr)
             if t==1:
-                d.rounded_rectangle((260,112,700,474),20,'#09265c','#ffdd44',4)
-                d.text((300,140),'KẾT QUẢ  /  TOP 5',font=big,fill='#ffdd44')
-                for k,row in enumerate(field[:5]):
-                    y=198+50*k
-                    d.text((320,y),str(k+1),font=big,fill='#ffdd44')
-                    icon=duck(row[1]).resize((47,44))
-                    screen.paste(icon,(405,y-10),icon)
-                    d.text((505,y),'#%03d'%row[0],font=big,fill='white')
+                d.rounded_rectangle((240,100,720,478),20,'#09265c','#ffdd44',4)
+                d.text((280,128),'KẾT QUẢ  /  TOP 5',font=big,fill='#ffdd44')
+            for rank,row in enumerate(top[:5] if t==1 else top):
+                x,y=(270,190+rank*53) if t==1 else (715,80+rank*44)
+                d.rounded_rectangle((x,y,x+(410 if t==1 else 238),y+40),8,'#09265c')
+                d.text((x+8,y+11),'#'+str(rank+1),font=small,fill=colors[rank] if rank<5 else "white")
+                name=names.get(row[0],'%03d'%row[0])
+                label=Image.new('RGBA',(480,28))
+                pen=ImageDraw.Draw(label)
+                pen.text((0,0),name,font=small,fill='white')
+                w=min(480,int(pen.textlength(name,font=small))+3)
+                label=label.crop((0,0,w,28)).resize((min(w,350 if t==1 else 188),28))
+                screen.paste(label,(x+42,y+11),label)
             encoder.stdin.write(screen.tobytes())
         encoder.stdin.close()
         if encoder.wait():raise RuntimeError('video error')
@@ -317,4 +336,5 @@ if __name__=='__main__':
     rid=int(sys.argv[1])
     with closing(sqlite3.connect(DB)) as db:
         seconds,field=db.execute('SELECT duration,draw FROM races WHERE id=?',(rid,)).fetchone()
-    render(movie(rid),json.loads(field),seconds,rid)
+        names=dict(db.execute('SELECT num,player FROM ducks WHERE race=?',(rid,)))
+    render(movie(rid),json.loads(field),seconds,rid,names)
