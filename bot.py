@@ -149,7 +149,58 @@ def _manage(db, data, now, memory=False):
                 log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
 
 
-async def _admin_request(bot, data, client, memory=False, duck=False):
+def _lei_query(action,data):
+    import json, re, secrets, sqlite3, time
+    from contextlib import closing
+    with closing(sqlite3.connect(DATABASE.with_name('lei.sqlite3'),timeout=4)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS rounds(id INTEGER PRIMARY KEY, start INTEGER, end INTEGER, answer INTEGER, prizes TEXT, actor TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS guesses(seq INTEGER PRIMARY KEY, rid INTEGER, player TEXT COLLATE NOCASE, guess INTEGER, at INTEGER, UNIQUE(rid,player))")
+        db.execute("BEGIN" if action=='event' else "BEGIN IMMEDIATE")
+        now=int(time.time()*1000)
+        latest=db.execute('SELECT coalesce(max(id),0) FROM rounds').fetchone()[0]
+        rid=data.get('rid',latest)
+        if type(rid)!=int or not 0<=rid<=latest: raise ValueError
+        op=data.get('op','view') if action=='admin' else 'view'
+        if op not in ('view','open','close'): raise ValueError
+        if op!='view':
+            if rid!=latest: raise ValueError
+            if op=='open':
+                if db.execute('SELECT 1 FROM rounds WHERE id=? AND end>?',(latest,now)).fetchone(): raise ValueError
+                minutes=data.get('minutes')
+                prizes=data.get('prizes')
+                if type(minutes)!=int or not 1<=minutes<=43200: raise ValueError
+                if not isinstance(prizes,list) or not 1<=len(prizes)<=100 or any(not isinstance(p,str) or not p.strip() or len(p)>80 for p in prizes): raise ValueError
+                rid=latest=latest+1
+                db.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?)',(rid,now,now+minutes*60000,secrets.randbelow(1000),json.dumps(prizes,ensure_ascii=False),data['_role']))
+            elif not db.execute('UPDATE rounds SET end=? WHERE id=? AND end>?',(now,rid,now)).rowcount: raise ValueError
+        if not rid:
+            if action=='join': raise ValueError
+            return dict(id=0,latest=latest,now=now,open=False,count=0,prizes=[],rows=[])
+        start,end,value,raw=db.execute('SELECT start,end,answer,prizes FROM rounds WHERE id=?',(rid,)).fetchone()
+        if action=='join':
+            name,num=data.get('id'),data.get('guess')
+            if rid!=latest or data.get('rid')!=rid or now>=end: return dict(error='closed')
+            if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_.-]{1,24}',name) or not isinstance(num,str) or not re.fullmatch('[0-9]{3}',num): raise ValueError
+            try: db.execute('INSERT INTO guesses(rid,player,guess,at) VALUES(?,?,?,?)',(rid,name,int(num),now))
+            except sqlite3.IntegrityError: return dict(error='duplicate')
+            return dict(id=name,guess=num,rid=rid,at=now)
+        prizes=json.loads(raw)
+        answer=f'{value:03d}'
+        a,b,c=map(int,answer)
+        out=dict(id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,clues=[a+b+c,a-b,c-b],rows=[],
+                 count=db.execute('SELECT count(*) FROM guesses WHERE rid=?',(rid,)).fetchone()[0])
+        if now>=end:
+            out['answer']=answer
+            out['rows']=db.execute("SELECT player,printf('%03d',guess),abs(guess-?),at FROM guesses WHERE rid=? ORDER BY 3,seq LIMIT ?",(value,rid,len(prizes))).fetchall()
+        if action=='admin':
+            page=data.get('offset',0)
+            if type(page)!=int or not 0<=page<=10000000: raise ValueError
+            out['offset']=page
+            out['entries']=db.execute("SELECT player,CASE WHEN ? THEN printf('%03d',guess) ELSE '???' END,at FROM guesses WHERE rid=? ORDER BY seq LIMIT 50 OFFSET ?",(now>=end,rid,page)).fetchall()
+        return out
+
+
+async def _admin_request(bot, data, client, memory=False, duck=False, lei=False):
     import secrets
     from aiohttp import web
     now = asyncio.get_running_loop().time()
@@ -187,6 +238,9 @@ async def _admin_request(bot, data, client, memory=False, duck=False):
     if data.get("op")=="logout":
         setattr(bot,"admin_session_"+role,("",0))
         return {}
+    if lei:
+        data["_role"]=role
+        return await asyncio.to_thread(_lei_query,"admin",data)
     if duck:
         data["_role"]=role
         return await asyncio.to_thread(duckrace.query,"admin",data)
@@ -883,6 +937,7 @@ async def _noel_start(bot, tunnel=False):
             if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path.endswith(("/start","/join")) else 90):
                 raise web.HTTPTooManyRequests()
             budgets[key] = budgets.get(key, 0) + 1
+        lei = request.path.startswith("/lei/")
         duck = request.path.startswith("/duck/")
         memory = request.path.startswith("/memory/")
         action = request.path.rsplit("/",1)[-1]
@@ -902,12 +957,16 @@ async def _noel_start(bot, tunnel=False):
                     if not 1<=rid<=100000000 or not duckrace.movie(rid).is_file():
                         raise web.HTTPNotFound()
                     return web.FileResponse(duckrace.movie(rid),headers={"Content-Type":"video/mp4","Cache-Control":"public,max-age=86400"})
-                if duck and action!="admin":
+                if lei and action!="admin":
+                    if action=="event" and "rid" in request.query:
+                        data["rid"]=int(request.query['rid'])
+                    result=await asyncio.to_thread(_lei_query,action,data)
+                elif duck and action!="admin":
                     if action=="event":
                         data["race"]=int(request.query.get("race","0"))
                     result=await asyncio.to_thread(duckrace.query,action,data)
                 elif action=="admin":
-                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local",memory,duck)
+                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local",memory,duck,lei)
                 else:
                     if action=="start":
                         data["_client"] = request.headers.get("CF-Connecting-IP","") if tunnel else ""
@@ -922,6 +981,9 @@ async def _noel_start(bot, tunnel=False):
         except (sqlite3.Error, asyncio.TimeoutError):
             raise web.HTTPServiceUnavailable()
 
+    app.router.add_get('/lei/event',handle)
+    app.router.add_post('/lei/join',handle)
+    app.router.add_post('/lei/admin',handle)
     app.router.add_get('/duck/event',handle)
     app.router.add_get('/duck/video',handle)
     app.router.add_post('/duck/join',handle)
