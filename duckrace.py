@@ -13,6 +13,7 @@ def init():
             start INTEGER,duration INTEGER,prizes TEXT,draw TEXT,video TEXT DEFAULT 'waiting');
         CREATE TABLE IF NOT EXISTS ducks(race INTEGER,num INTEGER,player TEXT COLLATE NOCASE,
             skin INTEGER,PRIMARY KEY(race,num),UNIQUE(race,player));
+        CREATE TABLE IF NOT EXISTS public_labels(race INTEGER,num INTEGER,PRIMARY KEY(race,num));
         CREATE TABLE IF NOT EXISTS audit(at INTEGER,actor TEXT,details TEXT);
         """)
         db.execute("INSERT OR IGNORE INTO races(id,enabled,opening,start,duration,prizes) VALUES(1,0,0,0,60,'[0,0,0,0,0]')")
@@ -122,6 +123,8 @@ def query(action,data):
             if not opened or rid!=latest or data.get('race')!=rid:return {'error':'closed'}
             try: db.execute('INSERT INTO ducks VALUES(?,?,?,?)',(rid,n+1,player,skin))
             except sqlite3.IntegrityError:return {'error':'duplicate'}
+            if data.get('showID') is True:
+                db.execute('INSERT INTO public_labels VALUES(?,?)',(rid,n+1))
             return {'num':n+1,'race':rid}
         draw=json.loads(r.pop('draw') or '[]')
         r.update(now=now,latest=latest,count=n,open=opened,finished=finished,prizes=json.loads(r['prizes']))
@@ -130,6 +133,7 @@ def query(action,data):
             if due() and draw:
                 with board_lock:
                     public=leader_numbers(json.dumps(draw),r['duration'])
+                r['labels']=dict(db.execute('SELECT d.num,d.player FROM ducks d JOIN public_labels l USING(race,num) WHERE d.race=?',(rid,)))
                 r['leaders']={i:name for i,name in db.execute('SELECT num,player FROM ducks WHERE race=?',(rid,)) if i in public}
         if action=='admin':
             r['winners']=[]
@@ -338,3 +342,4 @@ if __name__=='__main__':
         seconds,field=db.execute('SELECT duration,draw FROM races WHERE id=?',(rid,)).fetchone()
         names=dict(db.execute('SELECT num,player FROM ducks WHERE race=?',(rid,)))
     render(movie(rid),json.loads(field),seconds,rid,names)
+
