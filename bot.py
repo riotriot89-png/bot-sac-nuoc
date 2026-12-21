@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 
 import discord
+import duckrace
 from discord import app_commands
 from discord.ext import commands
 
@@ -148,7 +149,7 @@ def _manage(db, data, now, memory=False):
                 log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
 
 
-async def _admin_request(bot, data, client, memory=False):
+async def _admin_request(bot, data, client, memory=False, duck=False):
     import secrets
     from aiohttp import web
     now = asyncio.get_running_loop().time()
@@ -186,6 +187,9 @@ async def _admin_request(bot, data, client, memory=False):
     if data.get("op")=="logout":
         setattr(bot,"admin_session_"+role,("",0))
         return {}
+    if duck:
+        data["_role"]=role
+        return await asyncio.to_thread(duckrace.query,"admin",data)
     if data.get("op") not in ("view","settings","edit","reset","all"):
         raise web.HTTPForbidden()
     data["_role"]=role
@@ -832,6 +836,7 @@ async def _noel_start(bot, tunnel=False):
     from aiohttp import web
     await asyncio.to_thread(_noel_query, 'init', {})
     await asyncio.to_thread(_noel_query, 'init', {}, True)
+    await asyncio.to_thread(duckrace.init)
     @web.middleware
     async def browser_origin(request, handler):
         origin = request.headers.get("Origin")
@@ -841,7 +846,7 @@ async def _noel_start(bot, tunnel=False):
             raise web.HTTPForbidden()
         if request.method == "OPTIONS":
             method = {"event":"GET", "admin":"POST", "health": "GET", "rank": "GET", "start": "POST",
-                      "abandon":"POST", "finish": "POST", "history": "POST"}.get(request.path.rsplit('/',1)[-1])
+                      "join":"POST", "abandon":"POST", "finish": "POST", "history": "POST"}.get(request.path.rsplit('/',1)[-1])
             if not method or request.headers.get("Access-Control-Request-Method") != method:
                 raise web.HTTPForbidden()
             response = web.Response(status=204, headers={
@@ -875,9 +880,10 @@ async def _noel_start(bot, tunnel=False):
                 budgets.clear()
                 budgets[None] = minute
             key = (request.headers.get("CF-Connecting-IP", "unknown"), request.path)
-            if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path.endswith("/start") else 90):
+            if len(budgets) > 5000 or budgets.get(key, 0) >= (12 if request.path.endswith(("/start","/join")) else 90):
                 raise web.HTTPTooManyRequests()
             budgets[key] = budgets.get(key, 0) + 1
+        duck = request.path.startswith("/duck/")
         memory = request.path.startswith("/memory/")
         action = request.path.rsplit("/",1)[-1]
         try:
@@ -891,8 +897,17 @@ async def _noel_start(bot, tunnel=False):
                     data = await asyncio.wait_for(request.json(), 5)
                     if type(data) is not dict:
                         raise ValueError
-                if action=="admin":
-                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local",memory)
+                if duck and action=="video":
+                    rid=int(request.query.get("race","0"))
+                    if not 1<=rid<=100000000 or not duckrace.movie(rid).is_file():
+                        raise web.HTTPNotFound()
+                    return web.FileResponse(duckrace.movie(rid),headers={"Content-Type":"video/mp4","Cache-Control":"public,max-age=86400"})
+                if duck and action!="admin":
+                    if action=="event":
+                        data["race"]=int(request.query.get("race","0"))
+                    result=await asyncio.to_thread(duckrace.query,action,data)
+                elif action=="admin":
+                    result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local",memory,duck)
                 else:
                     if action=="start":
                         data["_client"] = request.headers.get("CF-Connecting-IP","") if tunnel else ""
@@ -907,6 +922,10 @@ async def _noel_start(bot, tunnel=False):
         except (sqlite3.Error, asyncio.TimeoutError):
             raise web.HTTPServiceUnavailable()
 
+    app.router.add_get('/duck/event',handle)
+    app.router.add_get('/duck/video',handle)
+    app.router.add_post('/duck/join',handle)
+    app.router.add_post('/duck/admin',handle)
     for action in ('health','rank','event'):
         app.router.add_get('/'+action, handle)
     for action in ('start','finish','history','admin','abandon'):
@@ -1185,6 +1204,7 @@ class Bot(commands.Bot):
         if self.noel_markers:
             try:
                 await _noel_start(self)
+                self.duck_worker = asyncio.create_task(duckrace.worker())
                 await _cf_restore(self)
             except Exception:
                 self.noel_runner = None
