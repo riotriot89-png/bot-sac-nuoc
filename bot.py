@@ -225,12 +225,15 @@ def _lei_query(action,data):
                  count=db.execute('SELECT count(*) FROM guesses WHERE rid=?',(rid,)).fetchone()[0])
         if now>=end:
             out['answer']=answer
-            out['rows']=db.execute("SELECT player,printf('%03d',guess),abs(guess-?),at FROM guesses WHERE rid=? ORDER BY 3,seq LIMIT ?",(value,rid,len(prizes))).fetchall()
+            out['rows']=db.execute("SELECT player,printf('%03d',guess),abs(guess-?),at FROM guesses WHERE rid=? ORDER BY 3,seq LIMIT ?",(value,rid,max(3,len(prizes)))).fetchall()
+            out['podium']=[r if i<len(prizes) else ('ID ẩn',r[1],r[2],0) for i,r in enumerate(out['rows'][:3])]
+            if action!='admin': out['rows']=out['rows'][:len(prizes)]
         if action=='admin':
             page=data.get('offset',0)
             if type(page)!=int or not 0<=page<=10000000: raise ValueError
             out['offset']=page
-            out['entries']=db.execute("SELECT player,CASE WHEN ? THEN printf('%03d',guess) ELSE '???' END,at FROM guesses WHERE rid=? ORDER BY seq LIMIT 50 OFFSET ?",(now>=end,rid,page)).fetchall()
+            out['adminAnswer']=answer
+            out['entries']=db.execute("SELECT player,printf('%03d',guess),at FROM guesses WHERE rid=? ORDER BY seq LIMIT 50 OFFSET ?",(rid,page)).fetchall()
         return out
 
 
