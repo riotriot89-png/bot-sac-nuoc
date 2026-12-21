@@ -22,6 +22,11 @@ def movie(rid):
     return ROOT / ('race-%d.mp4'%rid)
 
 
+def discard(rid):
+    for path in (movie(rid),movie(rid).with_suffix('.tmp.mp4')):
+        path.unlink(missing_ok=True)
+
+
 def query(action,data):
     now=int(time.time()*1000)
     with closing(sqlite3.connect(DB,timeout=4)) as db, db:
@@ -59,13 +64,20 @@ def query(action,data):
             op=data.get('op')
             if op=='new':
                 if rid!=latest or not finished: raise ValueError
+                db.execute("UPDATE races SET video='deleted' WHERE id=?",(rid,))
                 db.execute("INSERT INTO races(enabled,opening,start,duration,prizes) VALUES(0,0,0,60,'[0,0,0,0,0]')")
+                db.commit()
+                discard(rid)
                 rid=latest=latest+1
                 r=read()
                 finished=False
             elif op=='settings':
                 if rid!=latest or due(): raise ValueError
                 enabled,opening,start,duration,prizes=[data.get(k) for k in ('enabled','opening','start','duration','prizes')]
+                delay=data.get('afterMinutes')
+                if delay is not None:
+                    if type(delay)!=int or not 1<=delay<=525600:raise ValueError
+                    start=now+delay*60000
                 if (type(enabled)!=bool or any(type(v)!=int for v in [opening,start,duration])
                     or not 30<=duration<=120 or not 0<=opening<4102444800000
                     or not 0<=start<4102444800000 or (start and start<=max(now,opening))
@@ -107,7 +119,8 @@ def query(action,data):
 
 def status(rid,value):
     with closing(sqlite3.connect(DB)) as db,db:
-        db.execute("UPDATE races SET video=? WHERE id=?",(value,rid))
+        if not db.execute("UPDATE races SET video=? WHERE id=? AND video!='deleted'",(value,rid)).rowcount:
+            discard(rid)
 
 
 async def worker():
@@ -231,8 +244,9 @@ def render(path,field,duration,rid):
          '-movflags','+faststart',str(tmp)]
     bg=river()
     n=len(field)
-    size=48 if n<=40 else 29 if n<=150 else 19 if n<=350 else 10
+    size=min(47,int(370/max(1,math.ceil(math.sqrt(max(1,n-5)*.68)))),int(470/max(1,math.ceil(math.sqrt(max(1,n-5)/.68)))))
     sprites=[duck(i).resize((size,size),Image.Resampling.LANCZOS) for i in range(8)]
+    leaders=[duck(i).resize((49,46),Image.Resampling.LANCZOS) for i in range(8)]
     with subprocess.Popen(cmd,stdin=subprocess.PIPE) as encoder:
         for frame in range((duration+5)*fps):
             t=min(1,frame/(duration*fps))
@@ -250,16 +264,31 @@ def render(path,field,duration,rid):
                 flock.append((x,-k,int(y),row))
             flock.sort()
             top=sorted(flock,key=lambda a:(a[0]<850,-a[1] if a[0]>=850 else -a[0]))[:5]
-            d.text((15,15),'BOOM VIỆT   /   ĐUA VỊT   #%d'%rid,font=big,fill='#ffdc4e')
-            d.text((403,20),'TOP 5    '+'    '.join('#%03d'%p[3][0] for p in top),font=small,fill='white')
+            ordered=sorted(flock,key=lambda a:(a[0]<850,-a[1] if a[0]>=850 else -a[0]))
+            top=ordered[:5]
+            d.text((15,15),'ĐUA VỊT  #'+str(rid),font=big,fill='#ffffff')
+            colors=['#ffcf43','#cee7ff','#ffaf70','#8eeecb','#d4bbff']
+            for rank,p in enumerate(top):
+                left=185+rank*155
+                d.rounded_rectangle((left,8,left+142,47),9,colors[rank])
+                d.text((left+10,16),'%d    #%03d'%(rank+1,p[3][0]),font=small,fill='#0b274c')
             d.rectangle((0,55,int(960*t),59),'#ffd334')
-            for x,_,y,row in flock:
+            rows=max(1,math.ceil(math.sqrt(max(1,n-5)*.68)))
+            cols=max(1,math.ceil((n-5)/rows))
+            for rank,(_,_,_,row) in enumerate(ordered[5:]):
+                x=535-475*(rank//rows+.5)/cols
+                y=106+385*((rank%rows)+.5)/rows
                 sprite=sprites[row[1]]
-                if size>15:d.line((x-size,y+size*.37,x,y+size*.37),'#adffff',2)
-                screen.paste(sprite,(int(x)-size//2,y-size//2),sprite)
-            for x,_,y,row in top[:1]:
-                d.rounded_rectangle((x-34,y-39,x+34,y-16),7,'#0a305b')
-                d.text((x-27,y-39),'#%03d'%row[0],font=small,fill='#ffe55f')
+                screen.paste(sprite,(int(x)-size//2,int(y)-size//2),sprite)
+            for rank,(raw,_,_,row) in enumerate(top):
+                y=145+rank*76
+                x=int(666+rank*(-11)+t*176) if raw<850 else 890
+                if raw<850:x=min(823,x)
+                d.line((548,y+37,944,y+37),'#8bdee8',1)
+                d.rounded_rectangle((x-76,y-16,x-25,y+16),7,colors[rank])
+                d.text((x-69,y-12),'%03d'%row[0],font=small,fill='#0b274c')
+                spr=leaders[row[1]]
+                screen.paste(spr,(x-22,y-23),spr)
             if t==1:
                 d.rounded_rectangle((260,112,700,474),20,'#09265c','#ffdd44',4)
                 d.text((300,140),'KẾT QUẢ  /  TOP 5',font=big,fill='#ffdd44')
@@ -272,7 +301,15 @@ def render(path,field,duration,rid):
             encoder.stdin.write(screen.tobytes())
         encoder.stdin.close()
         if encoder.wait():raise RuntimeError('video error')
-    tmp.replace(path)
+    if path==movie(rid):
+        with closing(sqlite3.connect(DB,timeout=5)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT video FROM races WHERE id=?",(rid,)).fetchone()[0]=='deleted':
+                discard(rid)
+                return
+            tmp.replace(path)
+    else:
+        tmp.replace(path)
 
 
 if __name__=='__main__':
