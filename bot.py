@@ -282,7 +282,7 @@ def _memory_board(db, ticket, level, points, now):
     rng = secrets.SystemRandom()
     deck = rng.sample(pool, pairs) * 2
     rng.shuffle(deck)
-    preview = 0
+    preview = 3000
     seconds = max(32, pairs * 5 + 10 - max(0, level - 7) * 2)
     lives = max(8, pairs * 2 - max(0, level - 7) // 2)
     db.execute("""INSERT OR REPLACE INTO rounds
@@ -321,7 +321,6 @@ def _memory_finish(db, data, ticket, now):
             raise ValueError
         if deck[a]==deck[b]:
             matched.update((a,b))
-            score += 100
             last = t
         else:
             lives -= 1
@@ -333,8 +332,8 @@ def _memory_finish(db, data, ticket, now):
     bonus = 0
     if won:
         # Allow for transit, but never credit more time than the last reported pair.
-        used = max(elapsed, now - issued - 1500)
-        bonus = max(0, seconds * 1000 - used) // 1000 * 10
+        used = max(elapsed, now - issued - preview - 2000)
+        bonus = max(0, seconds * 1000 - used) // 100
         score += bonus
     if won and not data.get("stop"):
         result = _memory_board(db,ticket,level+1,score,now)
