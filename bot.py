@@ -164,6 +164,7 @@ def _lei_query(action,data):
         if type(rid)!=int or not 0<=rid<=latest: raise ValueError
         op=data.get('op','view') if action=='admin' else 'view'
         if op not in ('view','open','close','archive','change'): raise ValueError
+        if rid and not db.execute("SELECT 1 FROM rounds WHERE id=?",(rid,)).fetchone(): raise ValueError
         archived=bool(db.execute("SELECT 1 FROM lei_closed WHERE rid=?",(rid,)).fetchone())
         rev,changed=db.execute('SELECT count(*),max(changed) FROM lei_changes WHERE rid=?',(rid,)).fetchone()
         if op=='change':
@@ -180,6 +181,12 @@ def _lei_query(action,data):
             if not rid or rid!=latest or archived or not db.execute("SELECT 1 FROM rounds WHERE id=? AND end<=?",(rid,now)).fetchone(): raise ValueError
             db.execute("INSERT INTO lei_closed VALUES(?)",(rid,))
             archived=True
+            cutoff=rid-5
+            if cutoff>0:
+                for table in ('guesses','lei_changes','lei_closed','lei_receipts'):
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+                        db.execute('DELETE FROM '+table+' WHERE rid<=?',(cutoff,))
+                db.execute('DELETE FROM rounds WHERE id<=?',(cutoff,))
         elif op!='view':
             if rid!=latest: raise ValueError
             if op=='open':
@@ -196,10 +203,12 @@ def _lei_query(action,data):
                 rid=latest=latest+1
                 db.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?)',(rid,now,now+minutes*60000,int(custom) if custom else secrets.randbelow(1000),json.dumps(prizes,ensure_ascii=False),data['_role']))
             elif not db.execute('UPDATE rounds SET end=? WHERE id=? AND end>?',(now,rid,now)).rowcount: raise ValueError
+        history=db.execute("SELECT id,end FROM rounds JOIN lei_closed ON id=rid ORDER BY id DESC LIMIT 5").fetchall()
+        if rid and rid!=latest and rid not in [h[0] for h in history]: raise ValueError
         if archived and action=="event" and "rid" not in data: rid=0
         if not rid:
             if action=='join': raise ValueError
-            return dict(id=0,latest=latest,now=now,open=False,count=0,prizes=[],rows=[])
+            return dict(history=history,id=0,latest=latest,now=now,open=False,count=0,prizes=[],rows=[])
         start,end,value,raw=db.execute('SELECT start,end,answer,prizes FROM rounds WHERE id=?',(rid,)).fetchone()
         if action=='join':
             name,num=data.get('id'),data.get('guess')
@@ -212,7 +221,7 @@ def _lei_query(action,data):
             return dict(id=name,guess=num,rid=rid,at=now)
         prizes=json.loads(raw)
         answer=f'{value:03d}'
-        out=dict(archived=archived,id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,revision=rev,changed=changed,rows=[],
+        out=dict(history=history,archived=archived,id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,revision=rev,changed=changed,rows=[],
                  count=db.execute('SELECT count(*) FROM guesses WHERE rid=?',(rid,)).fetchone()[0])
         if now>=end:
             out['answer']=answer
