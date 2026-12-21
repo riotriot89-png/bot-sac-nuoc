@@ -153,6 +153,7 @@ def _lei_query(action,data):
     import json, re, secrets, sqlite3, time
     from contextlib import closing
     with closing(sqlite3.connect(DATABASE.with_name('lei.sqlite3'),timeout=4)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS lei_closed(rid INTEGER PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS rounds(id INTEGER PRIMARY KEY, start INTEGER, end INTEGER, answer INTEGER, prizes TEXT, actor TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS guesses(seq INTEGER PRIMARY KEY, rid INTEGER, player TEXT COLLATE NOCASE, guess INTEGER, at INTEGER, UNIQUE(rid,player))")
         db.execute("BEGIN" if action=='event' else "BEGIN IMMEDIATE")
@@ -161,18 +162,28 @@ def _lei_query(action,data):
         rid=data.get('rid',latest)
         if type(rid)!=int or not 0<=rid<=latest: raise ValueError
         op=data.get('op','view') if action=='admin' else 'view'
-        if op not in ('view','open','close'): raise ValueError
-        if op!='view':
+        if op not in ('view','open','close','archive'): raise ValueError
+        archived=bool(db.execute("SELECT 1 FROM lei_closed WHERE rid=?",(rid,)).fetchone())
+        if op=='archive':
+            if not rid or rid!=latest or archived or not db.execute("SELECT 1 FROM rounds WHERE id=? AND end<=?",(rid,now)).fetchone(): raise ValueError
+            db.execute("INSERT INTO lei_closed VALUES(?)",(rid,))
+            archived=True
+        elif op!='view':
             if rid!=latest: raise ValueError
             if op=='open':
                 if db.execute('SELECT 1 FROM rounds WHERE id=? AND end>?',(latest,now)).fetchone(): raise ValueError
+                if latest and not archived: raise ValueError
+                custom=data.get('answer','')
+                if not isinstance(custom,str) or custom and not re.fullmatch('[0-9]{3}',custom): raise ValueError
+                archived=False
                 minutes=data.get('minutes')
                 prizes=data.get('prizes')
                 if type(minutes)!=int or not 1<=minutes<=43200: raise ValueError
                 if not isinstance(prizes,list) or not 1<=len(prizes)<=100 or any(not isinstance(p,str) or not p.strip() or len(p)>80 for p in prizes): raise ValueError
                 rid=latest=latest+1
-                db.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?)',(rid,now,now+minutes*60000,secrets.randbelow(1000),json.dumps(prizes,ensure_ascii=False),data['_role']))
+                db.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?)',(rid,now,now+minutes*60000,int(custom) if custom else secrets.randbelow(1000),json.dumps(prizes,ensure_ascii=False),data['_role']))
             elif not db.execute('UPDATE rounds SET end=? WHERE id=? AND end>?',(now,rid,now)).rowcount: raise ValueError
+        if archived and action=="event" and "rid" not in data: rid=0
         if not rid:
             if action=='join': raise ValueError
             return dict(id=0,latest=latest,now=now,open=False,count=0,prizes=[],rows=[])
@@ -187,7 +198,7 @@ def _lei_query(action,data):
         prizes=json.loads(raw)
         answer=f'{value:03d}'
         a,b,c=map(int,answer)
-        out=dict(id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,clues=[a+b+c,a-b,c-b],rows=[],
+        out=dict(archived=archived,id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,clues=[a+b+c,a-b,c-b],rows=[],
                  count=db.execute('SELECT count(*) FROM guesses WHERE rid=?',(rid,)).fetchone()[0])
         if now>=end:
             out['answer']=answer
