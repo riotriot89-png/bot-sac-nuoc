@@ -719,13 +719,18 @@ async def _cf_command(bot, action):
     ok = await _cf_check(url)
     if task is not bot.cf_task or task.done() or bot.cf_url != url:
         return "Tunnel đã dừng."
+    links = (
+        f"Link Tunnel hiện tại\n```\n{url}\n```\n"
+        f"Kiểm tra: <{url}/health>\n"
+        "Sửa tunnel.txt: <https://github.com/riotriot89-png/bot-sac-nuoc/edit/bv-web-config/tunnel.txt>"
+    )
     if not ok:
-        return "Chưa xác minh được HTTPS. Thử lại bv tunnel sau 15 giây."
+        return f"⚠️ Chưa xác minh được HTTPS. Khoan thay link, thử lại bv tunnel sau 15 giây.\n{links}"
     if action == "game":
         await asyncio.to_thread(_cf_state, (bot.cf_mode, 1))
         bot.cf_wanted = bot.cf_live = True
     mode = "API Minigame đã mở." if bot.cf_live else "Chỉ mở /health. Dùng bv tunnel game để mở API Minigame."
-    return f"HTTPS hoạt động · <{url}/health>\n{mode}\nTắt bằng bv tunnel off."
+    return f"HTTPS hoạt động · {mode}\n{links}\nTắt bằng bv tunnel off."
 
 
 async def _noel_start(bot, tunnel=False):
