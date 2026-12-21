@@ -138,7 +138,13 @@ def _manage(db, data, now):
     rows=db.execute("""SELECT rowid,player,score,finished FROM official
         WHERE archived=0 AND finished IS NOT NULL AND instr(lower(player),lower(?))>0
         ORDER BY score DESC,finished,rowid LIMIT 51 OFFSET ?""",(query,page*50)).fetchall()
-    return dict(event=_event(db,now),rows=rows[:50],more=len(rows)>50,
+    shared = dict(db.execute("""SELECT o.rowid, count(DISTINCT other.player)
+        FROM noel_sources s JOIN official o ON o.ticket=s.ticket
+        JOIN noel_sources other ON other.day=s.day AND other.network=s.network
+        WHERE s.day=? AND o.rowid IN (SELECT rowid FROM official WHERE archived=0 AND finished IS NOT NULL
+        AND instr(lower(player),lower(?))>0 ORDER BY score DESC,finished,rowid LIMIT 50 OFFSET ?)
+        GROUP BY o.rowid HAVING count(DISTINCT other.player)>2""",(_vn_day(now),query,page*50)))
+    return dict(event=_event(db,now),rows=rows[:50],more=len(rows)>50,shared=shared,
                 log=db.execute("SELECT * FROM noel_log ORDER BY rowid DESC LIMIT 20").fetchall())
 
 
@@ -261,6 +267,10 @@ def _is_staff(uid):
         return False
 
 
+def _vn_day(now):
+    return (now + 25200000) // 86400000 * 86400000 - 25200000
+
+
 def _noel_query(action, data):
     import re
     import time
@@ -272,6 +282,13 @@ def _noel_query(action, data):
                 ticket TEXT PRIMARY KEY, player TEXT NOT NULL, seed INTEGER NOT NULL,
                 started INTEGER NOT NULL, score INTEGER, finished INTEGER, archived INTEGER NOT NULL DEFAULT 0)""")
             db.execute("CREATE INDEX IF NOT EXISTS official_pending ON official(started) WHERE finished IS NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS official_id_day ON official(player COLLATE NOCASE,started)")
+            db.execute("""CREATE TABLE IF NOT EXISTS noel_sources(
+                ticket TEXT PRIMARY KEY, day INTEGER NOT NULL, browser TEXT NOT NULL,
+                player TEXT NOT NULL, network TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS noel_browser ON noel_sources(day,browser,player)")
+            db.execute("CREATE INDEX IF NOT EXISTS noel_network ON noel_sources(day,network,player)")
+            db.execute("CREATE TABLE IF NOT EXISTS noel_daily_key(day INTEGER PRIMARY KEY, secret BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_staff(user TEXT,salt BLOB,digest BLOB,discord_id TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_auth(user TEXT,salt BLOB,digest BLOB)")
             db.execute("CREATE TABLE IF NOT EXISTS noel_event(enabled INTEGER,start INTEGER,end INTEGER,a INTEGER,b INTEGER,c INTEGER)")
@@ -302,15 +319,46 @@ def _noel_query(action, data):
             if not isinstance(player, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,24}', player):
                 raise ValueError
             ticket, seed = secrets.token_urlsafe(32), secrets.randbits(32)
-            db.execute("DELETE FROM official WHERE finished IS NULL AND started < ?", (now-900000,))
-            if db.execute("SELECT count(*) FROM official WHERE archived=0 AND finished IS NULL").fetchone()[0] >= 3000:
+            import hashlib, hmac, ipaddress
+            browser = data.get("browser")
+            if not isinstance(browser,str) or not re.fullmatch("[0-9a-f]{32}",browser):
+                return {"limit":"browser"}
+            now = int(time.time()*1000)
+            day = _vn_day(now)
+            db.execute("DELETE FROM official WHERE finished IS NULL AND started < ?", (min(day,now-900000),))
+            db.execute("DELETE FROM noel_sources WHERE day<?",(day,))
+            db.execute("DELETE FROM noel_daily_key WHERE day<?",(day,))
+            db.execute("INSERT OR IGNORE INTO noel_daily_key VALUES (?,?)",(day,secrets.token_bytes(32)))
+            secret = db.execute("SELECT secret FROM noel_daily_key WHERE day=?",(day,)).fetchone()[0]
+            def tag(value):
+                return hmac.new(secret,value.encode(),hashlib.sha256).hexdigest()
+            browser = tag("browser/"+browser)
+            try:
+                network = tag("ip/"+str(ipaddress.ip_address(data.get("_client",""))))
+            except ValueError:
+                network = None
+            ids = {v[0] for v in db.execute("SELECT DISTINCT player FROM noel_sources WHERE day=? AND browser=?",(day,browser))}
+            if player.lower() not in ids and len(ids)>=2:
+                return {"limit":"ids"}
+            active = db.execute("""SELECT started FROM official WHERE player=? COLLATE NOCASE
+                AND archived=0 AND finished IS NULL AND started>=? LIMIT 1""",(player,now-900000)).fetchone()
+            if active:
+                return {"limit":"active","seconds":max(1,(active[0]+901000-now)//1000)}
+            used = db.execute("SELECT count(*) FROM official WHERE player=? COLLATE NOCASE AND started>=?",(player,day)).fetchone()[0]
+            if used>=5:
+                return {"limit":"daily"}
+            if db.execute("SELECT count(*) FROM official WHERE archived=0 AND finished IS NULL AND started>=?",(now-900000,)).fetchone()[0] >= 3000:
                 raise OverflowError
             db.execute("INSERT INTO official(ticket,player,seed,started) VALUES(?,?,?,?)",
                        (ticket, player, seed, now))
-            return {'seed':seed, 'ticket':ticket}
+            db.execute("INSERT INTO noel_sources VALUES (?,?,?,?,?)",(ticket,day,browser,player.lower(),network))
+            return {'seed':seed, 'ticket':ticket, 'remaining':4-used}
         ticket = data.get('ticket')
         if not isinstance(ticket, str) or len(ticket) != 43:
             raise ValueError
+        if action == "abandon":
+            db.execute("UPDATE official SET archived=1 WHERE ticket=? AND finished IS NULL",(ticket,))
+            return {"ok":True}
         if action == "finish":
             db.execute("BEGIN IMMEDIATE")
             if not _event(db,now)["open"]:
@@ -692,7 +740,7 @@ async def _noel_start(bot, tunnel=False):
             raise web.HTTPForbidden()
         if request.method == "OPTIONS":
             method = {"event":"GET", "admin":"POST", "health": "GET", "rank": "GET", "start": "POST",
-                      "finish": "POST", "history": "POST"}.get(request.path[1:])
+                      "abandon":"POST", "finish": "POST", "history": "POST"}.get(request.path[1:])
             if not method or request.headers.get("Access-Control-Request-Method") != method:
                 raise web.HTTPForbidden()
             response = web.Response(status=204, headers={
@@ -744,7 +792,11 @@ async def _noel_start(bot, tunnel=False):
                 if action=="admin":
                     result = await _admin_request(bot,data,request.headers.get("CF-Connecting-IP","unknown") if tunnel else "local")
                 else:
+                    if action=="start":
+                        data["_client"] = request.headers.get("CF-Connecting-IP","") if tunnel else ""
                     result = await asyncio.to_thread(_noel_query, action, data)
+                    if action=="start" and "limit" in result:
+                        return web.json_response(result,status=409,headers={"Cache-Control":"no-store"})
                 return web.json_response(result, headers={'Cache-Control':'no-store'})
         except (ValueError, RecursionError, LookupError):
             raise web.HTTPBadRequest()
@@ -755,7 +807,7 @@ async def _noel_start(bot, tunnel=False):
 
     for action in ('health','rank','event'):
         app.router.add_get('/'+action, handle)
-    for action in ('start','finish','history','admin'):
+    for action in ('start','finish','history','admin','abandon'):
         app.router.add_post('/'+action, handle)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
