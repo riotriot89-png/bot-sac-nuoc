@@ -153,6 +153,8 @@ def _lei_query(action,data):
     import json, re, secrets, sqlite3, time
     from contextlib import closing
     with closing(sqlite3.connect(DATABASE.with_name('lei.sqlite3'),timeout=4)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS lei_changes(id INTEGER PRIMARY KEY,rid INTEGER,changed INTEGER,actor TEXT,previous INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS lei_receipts(rid INTEGER,player TEXT COLLATE NOCASE,proof TEXT,revision INTEGER,PRIMARY KEY(rid,player))")
         db.execute("CREATE TABLE IF NOT EXISTS lei_closed(rid INTEGER PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS rounds(id INTEGER PRIMARY KEY, start INTEGER, end INTEGER, answer INTEGER, prizes TEXT, actor TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS guesses(seq INTEGER PRIMARY KEY, rid INTEGER, player TEXT COLLATE NOCASE, guess INTEGER, at INTEGER, UNIQUE(rid,player))")
@@ -162,9 +164,20 @@ def _lei_query(action,data):
         rid=data.get('rid',latest)
         if type(rid)!=int or not 0<=rid<=latest: raise ValueError
         op=data.get('op','view') if action=='admin' else 'view'
-        if op not in ('view','open','close','archive'): raise ValueError
+        if op not in ('view','open','close','archive','change'): raise ValueError
         archived=bool(db.execute("SELECT 1 FROM lei_closed WHERE rid=?",(rid,)).fetchone())
-        if op=='archive':
+        rev,changed=db.execute('SELECT count(*),max(changed) FROM lei_changes WHERE rid=?',(rid,)).fetchone()
+        if op=='change':
+            number=data.get('answer')
+            if not rid or rid!=latest or data.get('rid')!=rid or data.get('revision')!=rev or not isinstance(number,str) or not re.fullmatch('[0-9]{3}',number): raise ValueError
+            old=db.execute('SELECT answer FROM rounds WHERE id=? AND end>?',(rid,now)).fetchone()
+            if not old: raise ValueError
+            if old[0]!=int(number):
+                db.execute('INSERT INTO lei_changes(rid,changed,actor,previous) VALUES(?,?,?,?)',(rid,now,data['_role'],old[0]))
+                db.execute('UPDATE rounds SET answer=? WHERE id=?',(int(number),rid))
+                rev+=1
+                changed=now
+        elif op=='archive':
             if not rid or rid!=latest or archived or not db.execute("SELECT 1 FROM rounds WHERE id=? AND end<=?",(rid,now)).fetchone(): raise ValueError
             db.execute("INSERT INTO lei_closed VALUES(?)",(rid,))
             archived=True
@@ -175,6 +188,7 @@ def _lei_query(action,data):
                 if latest and not archived: raise ValueError
                 custom=data.get('answer','')
                 if not isinstance(custom,str) or custom and not re.fullmatch('[0-9]{3}',custom): raise ValueError
+                rev,changed=0,None
                 archived=False
                 minutes=data.get('minutes')
                 prizes=data.get('prizes')
@@ -192,13 +206,21 @@ def _lei_query(action,data):
             name,num=data.get('id'),data.get('guess')
             if rid!=latest or data.get('rid')!=rid or now>=end: return dict(error='closed')
             if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_.-]{1,24}',name) or not isinstance(num,str) or not re.fullmatch('[0-9]{3}',num): raise ValueError
-            try: db.execute('INSERT INTO guesses(rid,player,guess,at) VALUES(?,?,?,?)',(rid,name,int(num),now))
-            except sqlite3.IntegrityError: return dict(error='duplicate')
+            if data.get('revision',0)!=rev: return dict(error='changed')
+            proof=data.get('proof','')
+            if not isinstance(proof,str) or not re.fullmatch('[0-9a-f]{32}|',proof): raise ValueError
+            prev=db.execute('SELECT guess,at FROM guesses WHERE rid=? AND player=?',(rid,name)).fetchone()
+            if prev:
+                saved=db.execute('SELECT proof,revision FROM lei_receipts WHERE rid=? AND player=?',(rid,name)).fetchone()
+                if not saved or not proof or not secrets.compare_digest(saved[0],proof) or saved[1]>=rev: return dict(error='duplicate')
+                if prev[0]==int(num): return dict(id=name,guess=num,rid=rid,at=prev[1])
+                db.execute('DELETE FROM guesses WHERE rid=? AND player=?',(rid,name))
+            db.execute('INSERT INTO guesses(rid,player,guess,at) VALUES(?,?,?,?)',(rid,name,int(num),now))
+            db.execute('INSERT OR REPLACE INTO lei_receipts VALUES(?,?,?,?)',(rid,name,proof,rev))
             return dict(id=name,guess=num,rid=rid,at=now)
         prizes=json.loads(raw)
         answer=f'{value:03d}'
-        a,b,c=map(int,answer)
-        out=dict(archived=archived,id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,clues=[a+b+c,a-b,c-b],rows=[],
+        out=dict(archived=archived,id=rid,latest=latest,start=start,end=end,open=now<end,now=now,prizes=prizes,revision=rev,changed=changed,rows=[],
                  count=db.execute('SELECT count(*) FROM guesses WHERE rid=?',(rid,)).fetchone()[0])
         if now>=end:
             out['answer']=answer
